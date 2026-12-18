@@ -1,0 +1,2280 @@
+// Claude Island: una isla dinámica alrededor del notch del Mac que muestra
+// el estado de las sesiones de Claude Code.
+//
+// El mismo ejecutable tiene dos modos:
+//   ClaudeIsland hook   lee un evento de hook de Claude Code por stdin y
+//                       actualiza el estado de esa sesión en disco; sale al instante.
+//   ClaudeIsland        la app: lee esos estados y dibuja la isla.
+
+import AppKit
+import ImageIO
+import ServiceManagement
+import SwiftUI
+
+// MARK: - Rutas compartidas
+
+enum Paths {
+    static let root = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/ClaudeIsland", isDirectory: true)
+    static let sessions = root.appendingPathComponent("sessions", isDirectory: true)
+    static let usage = root.appendingPathComponent("usage.json")
+}
+
+// MARK: - Modo línea de estado
+//
+// Claude Code pasa a la línea de estado el uso de los límites del plan
+// (`rate_limits`: ventana de 5 horas y semanal). Se guarda para la isla y se
+// imprime una línea corta para la terminal.
+
+func runStatusline() -> Never {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let event = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] ?? [:]
+    var line = "Claude"
+
+    if let limits = event["rate_limits"] as? [String: Any] {
+        var usage: [String: Any] = ["updatedAt": Date().timeIntervalSince1970]
+        var parts: [String] = []
+        for (key, label) in [("five_hour", "5 h"), ("seven_day", "semana")] {
+            guard let window = limits[key] as? [String: Any],
+                  let used = (window["used_percentage"] as? NSNumber)?.doubleValue
+            else { continue }
+            var entry: [String: Any] = ["usedPercentage": used, "measuredAt": Date().timeIntervalSince1970]
+            if let reset = parseReset(window["resets_at"]) { entry["resetsAt"] = reset }
+            usage[key] = entry
+            parts.append("\(label) \(Int(used.rounded())) %")
+        }
+        if !parts.isEmpty {
+            try? FileManager.default.createDirectory(at: Paths.root, withIntermediateDirectories: true)
+            if let data = try? JSONSerialization.data(withJSONObject: usage) {
+                try? data.write(to: Paths.usage, options: .atomic)
+            }
+            line = "Uso · " + parts.joined(separator: " · ")
+        }
+    }
+    print(line)
+    exit(0)
+}
+
+func parseReset(_ value: Any?) -> Double? {
+    if let n = value as? NSNumber {
+        let v = n.doubleValue
+        return v > 1e12 ? v / 1000 : v
+    }
+    if let s = value as? String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d.timeIntervalSince1970 }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)?.timeIntervalSince1970
+    }
+    return nil
+}
+
+// MARK: - Modo hook
+
+func runHook() -> Never {
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    guard
+        let event = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any],
+        let sessionId = event["session_id"] as? String,
+        let name = event["hook_event_name"] as? String,
+        !sessionId.contains("/")
+    else { exit(0) }
+
+    let fm = FileManager.default
+    try? fm.createDirectory(at: Paths.sessions, withIntermediateDirectories: true)
+    let file = Paths.sessions.appendingPathComponent("\(sessionId).json")
+
+    if name == "SessionEnd" {
+        try? fm.removeItem(at: file)
+        exit(0)
+    }
+
+    var state = (try? Data(contentsOf: file))
+        .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
+    let now = Date().timeIntervalSince1970
+
+    state["sessionId"] = sessionId
+    state["updatedAt"] = now
+    if let cwd = event["cwd"] as? String { state["cwd"] = cwd }
+    if let path = event["transcript_path"] as? String { state["transcriptPath"] = path }
+
+    switch name {
+    case "SessionStart":
+        if state["phase"] == nil { state["phase"] = "idle" }
+        state["greetedAt"] = now
+
+    case "UserPromptSubmit":
+        state["phase"] = "working"
+        state["turnStartedAt"] = now
+        state["activity"] = "thinking"
+        state["endedAt"] = nil
+        state["summary"] = nil
+        state["waitingMessage"] = nil
+        // Los tokens de este turno se cuentan desde este punto del transcript.
+        var offset: Int64 = 0
+        if let path = state["transcriptPath"] as? String,
+           let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber {
+            offset = size.int64Value
+        }
+        state["turnOffset"] = offset
+
+    case "PermissionRequest":
+        state["phase"] = "waiting"
+        let tool = event["tool_name"] as? String ?? ""
+        state["waitingMessage"] = "Quiere usar \(friendlyTool(tool))"
+        let requestId = UUID().uuidString
+        state["permissionRequest"] = [
+            "id": requestId,
+            "tool": friendlyTool(tool),
+            "detail": permissionDetail(event["tool_input"] as? [String: Any] ?? [:]),
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: state) {
+            try? data.write(to: file, options: .atomic)
+        }
+        awaitIslandDecision(requestId: requestId, file: file)
+
+    case "Notification":
+        let type = event["notification_type"] as? String ?? ""
+        if type == "permission_prompt" || type == "elicitation_dialog" {
+            state["phase"] = "waiting"
+            if state["waitingMessage"] == nil, let message = event["message"] as? String {
+                state["waitingMessage"] = message
+            }
+        }
+
+    case "PreToolUse":
+        state["activity"] = activity(forTool: event["tool_name"] as? String ?? "")
+
+    case "StopFailure":
+        state["phase"] = "stopped"
+        state["endedAt"] = now
+        state["errorAt"] = now
+        state["waitingMessage"] = nil
+
+    case "PostToolUse", "PostToolUseFailure":
+        state["activity"] = "thinking"
+        state["permissionRequest"] = nil
+        if name == "PostToolUseFailure" { state["errorAt"] = now }
+        if state["phase"] as? String == "waiting" {
+            state["phase"] = "working"
+            state["waitingMessage"] = nil
+        }
+
+    case "Stop":
+        state["permissionRequest"] = nil
+        state["phase"] = "done"
+        state["endedAt"] = now
+        state["waitingMessage"] = nil
+        if let message = event["last_assistant_message"] as? String, !message.isEmpty {
+            state["summary"] = message
+        }
+
+    default:
+        break
+    }
+
+    if let data = try? JSONSerialization.data(withJSONObject: state) {
+        try? data.write(to: file, options: .atomic)
+    }
+    exit(0)
+}
+
+/// Lo que la isla enseña antes de aprobar: el comando, el archivo o la web.
+func permissionDetail(_ input: [String: Any]) -> String {
+    for key in ["command", "file_path", "notebook_path", "url", "pattern", "query", "path", "description", "prompt"] {
+        if let v = input[key] as? String, !v.isEmpty { return String(v.prefix(400)) }
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: input),
+       let text = String(data: data, encoding: .utf8) { return String(text.prefix(400)) }
+    return ""
+}
+
+/// Espera a que respondas desde la isla. Nunca decide sola: si la isla está
+/// cerrada, si tienes Claude delante o si pasan 110 s, devuelve la pregunta
+/// a Claude sin decidir nada.
+func awaitIslandDecision(requestId: String, file: URL) -> Never {
+    let responses = Paths.root.appendingPathComponent("responses", isDirectory: true)
+    let answer = responses.appendingPathComponent("\(requestId).json")
+    let enabled = UserDefaults.standard.object(forKey: "approveFromIsland") as? Bool ?? true
+    var decision: String?
+    let deadline = Date().addingTimeInterval(110)
+
+    func islandRunning() -> Bool {
+        NSRunningApplication.runningApplications(withBundleIdentifier: "local.claude-island")
+            .contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+    }
+    func claudeInFront() -> Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == ChatWatcher.bundleId
+    }
+
+    if enabled {
+        while Date() < deadline, islandRunning(), !claudeInFront() {
+            if let data = try? Data(contentsOf: answer),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+               let behavior = obj["behavior"] as? String, behavior == "allow" || behavior == "deny" {
+                decision = behavior
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+    }
+    try? FileManager.default.removeItem(at: answer)
+
+    // Quita la pregunta de la isla (vuelve a leer: otros hooks pueden haber escrito).
+    var state = (try? Data(contentsOf: file))
+        .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
+    if (state["permissionRequest"] as? [String: Any])?["id"] as? String == requestId {
+        state["permissionRequest"] = nil
+        if decision != nil {
+            state["phase"] = "working"
+            state["waitingMessage"] = nil
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: state) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    if let decision {
+        var body: [String: Any] = ["behavior": decision]
+        if decision == "deny" { body["message"] = "Denegado desde Claude Island" }
+        let out: [String: Any] = ["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": body]]
+        if let data = try? JSONSerialization.data(withJSONObject: out) {
+            FileHandle.standardOutput.write(data)
+        }
+    }
+    exit(0)
+}
+
+/// Qué hace Claude según la herramienta: leer, escribir o pensar.
+func activity(forTool tool: String) -> String {
+    let commands: Set = ["Bash", "BashOutput", "KillShell", "PowerShell"]
+    if commands.contains(tool) { return "commanding" }
+    let reading: Set = ["Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "NotebookRead"]
+    let writing: Set = ["Edit", "Write", "MultiEdit", "NotebookEdit"]
+    if reading.contains(tool) || tool.contains("read") || tool.contains("search") || tool.contains("fetch") { return "reading" }
+    if writing.contains(tool) || tool.contains("write") || tool.contains("edit") || tool.contains("create") { return "writing" }
+    return "thinking"
+}
+
+func friendlyTool(_ tool: String) -> String {
+    if tool.hasPrefix("mcp__") {
+        return tool.split(separator: "__").last.map(String.init) ?? tool
+    }
+    return tool
+}
+
+// MARK: - Modelo
+
+/// Lo hecho hoy: tareas terminadas, tokens y tiempo de trabajo.
+struct DayStats: Equatable {
+    var day = ""
+    var tasks = 0
+    var tokens = 0
+    var seconds: Double = 0
+
+    static func key(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
+    static func load() -> DayStats {
+        let day = key(Date())
+        let d = UserDefaults.standard.dictionary(forKey: "stats-\(day)") ?? [:]
+        return DayStats(day: day, tasks: d["tasks"] as? Int ?? 0, tokens: d["tokens"] as? Int ?? 0, seconds: d["seconds"] as? Double ?? 0)
+    }
+
+    static func add(tasks: Int, tokens: Int, seconds: Double) -> DayStats {
+        var s = load()
+        s.tasks += tasks
+        s.tokens += tokens
+        s.seconds += seconds
+        UserDefaults.standard.set(["tasks": s.tasks, "tokens": s.tokens, "seconds": s.seconds], forKey: "stats-\(s.day)")
+        return s
+    }
+}
+
+struct PermissionAsk: Equatable {
+    var id: String
+    var tool: String
+    var detail: String
+}
+
+enum Phase: String {
+    case idle, working, waiting, done, stopped
+}
+
+struct Session: Identifiable, Equatable {
+    let id: String
+    var name: String
+    var phase: Phase
+    var turnStartedAt: Date?
+    var endedAt: Date?
+    var summary: String?
+    var waitingMessage: String?
+    var inputTokens = 0
+    var outputTokens = 0
+    /// Un chat de Claude Desktop: sin hooks ni tokens, visto en su ventana.
+    var isChat = false
+    /// El navegador donde está el chat, si no es la app de Claude.
+    var browser: String?
+    /// Lo que hace ahora: "reading", "writing" o "thinking".
+    var activity: String?
+    /// Una petición de permiso que puedes responder desde la isla.
+    var permission: PermissionAsk?
+    /// Contexto usado y tamaño de la ventana, si se conocen.
+    var contextTokens: Int?
+    var contextWindow: Int?
+
+    var contextPercent: Int? {
+        guard let used = contextTokens, let window = contextWindow, window > 0 else { return nil }
+        return min(100, Int((Double(used) / Double(window) * 100).rounded()))
+    }
+
+    var greetedAt: Date?
+    var errorAt: Date?
+
+    /// Qué hace la mascota por esta sesión en este momento.
+    /// La tarea acabó por un error (StopFailure), no por una herramienta que
+    /// falló a mitad y de la que Claude se recupera solo.
+    var endedWithError: Bool {
+        guard isFinished, let e = errorAt, let end = endedAt else { return false }
+        return abs(end.timeIntervalSince(e)) < 1
+    }
+
+    /// Qué hace la mascota por esta sesión. El tick y el error de una tarea
+    /// terminada se quedan hasta que la revisas (`isReviewed`).
+    func mascot(now: Date, isReviewed: Bool = false) -> MascotState {
+        if isFinished {
+            if isReviewed { return .idle }
+            return endedWithError ? .error : (phase == .done ? .done : .idle)
+        }
+        if let e = errorAt, now.timeIntervalSince(e) < 4 { return .error }
+        switch phase {
+        case .working:
+            if isChat { return .writing }
+            switch activity {
+            case "reading": return .reading
+            case "writing": return .writing
+            case "commanding": return .commanding
+            default: return .thinking
+            }
+        case .waiting: return .asking
+        case .idle:
+            if let g = greetedAt, now.timeIntervalSince(g) < 5 { return .waving }
+            return .idle
+        default: return .idle
+        }
+    }
+
+    var turnKey: String { "\(id)#\(turnStartedAt?.timeIntervalSince1970 ?? 0)" }
+
+    func elapsed(now: Date) -> TimeInterval {
+        guard let start = turnStartedAt else { return 0 }
+        let end = (phase == .done || phase == .stopped) ? (endedAt ?? now) : now
+        return max(0, end.timeIntervalSince(start))
+    }
+
+    var isFinished: Bool { phase == .done || phase == .stopped }
+}
+
+/// Lee el transcript de una sesión de forma incremental desde el inicio del
+/// turno y suma los tokens de cada respuesta (sin contar dos veces un mismo
+/// mensaje, que el transcript repite por bloque).
+final class TranscriptTracker {
+    let path: String
+    let turnKey: String
+    private var offset: Int64
+    private var pending = Data()
+    private var usage: [String: (input: Int, output: Int)] = [:]
+    private(set) var lastText: String?
+    /// Tokens de contexto de la última respuesta (lo que el modelo tenía delante).
+    private(set) var lastContext: Int?
+    private(set) var isInterrupted = false
+    private(set) var lastModified: Date?
+
+    private static let assistantMarker = Data("\"assistant\"".utf8)
+    private static let interruptMarker = Data("[Request interrupted by user".utf8)
+
+    init(path: String, turnKey: String, offset: Int64) {
+        self.path = path
+        self.turnKey = turnKey
+        self.offset = offset
+    }
+
+    var inputTokens: Int { usage.values.reduce(0) { $0 + $1.input } }
+    var outputTokens: Int { usage.values.reduce(0) { $0 + $1.output } }
+
+    func poll() {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return }
+        defer { try? handle.close() }
+        lastModified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        guard let end = try? handle.seekToEnd() else { return }
+        if Int64(end) < offset { offset = 0 }
+        guard Int64(end) > offset else { return }
+        try? handle.seek(toOffset: UInt64(offset))
+        let chunk = handle.readData(ofLength: min(Int(Int64(end) - offset), 64 << 20))
+        offset += Int64(chunk.count)
+        pending.append(chunk)
+
+        guard let lastNewline = pending.lastIndex(of: 0x0A) else { return }
+        let complete = pending.subdata(in: pending.startIndex..<lastNewline)
+        pending = pending.subdata(in: (lastNewline + 1)..<pending.endIndex)
+        for line in complete.split(separator: 0x0A) { parse(Data(line)) }
+    }
+
+    private func parse(_ line: Data) {
+        let isAssistant = line.range(of: Self.assistantMarker) != nil
+        let isInterrupt = line.range(of: Self.interruptMarker) != nil
+        guard isAssistant || isInterrupt,
+              let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              obj["isSidechain"] as? Bool != true
+        else { return }
+
+        let type = obj["type"] as? String
+        if type == "user", isInterrupt {
+            isInterrupted = true
+            return
+        }
+        guard type == "assistant", let message = obj["message"] as? [String: Any] else { return }
+        isInterrupted = false
+
+        if let id = message["id"] as? String, let u = message["usage"] as? [String: Any] {
+            let int = { (key: String) in (u[key] as? NSNumber)?.intValue ?? 0 }
+            usage[id] = (
+                int("input_tokens") + int("cache_creation_input_tokens") + int("cache_read_input_tokens"),
+                int("output_tokens")
+            )
+            lastContext = int("input_tokens") + int("cache_creation_input_tokens") + int("cache_read_input_tokens") + int("output_tokens")
+        }
+        if let blocks = message["content"] as? [[String: Any]] {
+            let text = blocks.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { lastText = text }
+        }
+    }
+}
+
+/// Vigila los chats de Claude Desktop, que no lanzan hooks: lee la ventana de
+/// la app con la API de Accesibilidad. Mientras Claude responde, la vista del
+/// chat muestra un botón para detener la respuesta.
+final class ChatWatcher {
+    struct Snapshot: Equatable {
+        var isTrusted = false
+        var isRunning = false
+        /// Chats que están respondiendo, por ruta (`/chat/<id>`) y su título.
+        var active: [String: String] = [:]
+        /// Para un chat abierto en un navegador, cuál (para volver a él).
+        var sources: [String: String] = [:]
+        /// El uso leído en la página de uso de Ajustes, si está abierta.
+        var usage: Usage?
+        /// El contexto de la sesión de Code que se ve: «Contexto 306.5 k / 400 k (77%)».
+        var context: SeenContext?
+    }
+
+    struct SeenContext: Equatable {
+        var localId: String
+        var used: Int
+        var window: Int
+    }
+
+    /// «Contexto 306.5 k / 400 k (77%)» → (306 500, 400 000).
+    static func parseContextLabel(_ label: String) -> (used: Int, window: Int)? {
+        guard let r = label.range(of: #"([\d.,]+)\s*([kKmM])?\s*/\s*([\d.,]+)\s*([kKmM])?"#, options: .regularExpression) else { return nil }
+        let parts = label[r].components(separatedBy: "/")
+        func num(_ s: String) -> Int? {
+            let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+            let mult: Double = t.hasSuffix("m") ? 1_000_000 : t.hasSuffix("k") ? 1000 : 1
+            let digits = t.filter { $0.isNumber || $0 == "." || $0 == "," }.replacingOccurrences(of: ",", with: ".")
+            return Double(digits).map { Int($0 * mult) }
+        }
+        guard parts.count == 2, let u = num(parts[0]), let w = num(parts[1]), w > 0 else { return nil }
+        return (u, w)
+    }
+
+    private let queue = DispatchQueue(label: "chat-watcher", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var enabledPIDs: Set<pid_t> = []
+    var onUpdate: ((Snapshot) -> Void)?
+
+    static let bundleId = "com.anthropic.claudefordesktop"
+
+    func start() {
+        // Pide el permiso de Accesibilidad una sola vez; sin él no se ven los chats.
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(options)
+
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.loop() }
+    }
+
+    /// Cada 1,5 s si hay algo en marcha; cada 5 s si no, para gastar menos.
+    var isBusy: () -> Bool = { true }
+
+    private func loop() {
+        scan()
+        let busy = DispatchQueue.main.sync { isBusy() }
+        queue.asyncAfter(deadline: .now() + (busy ? 1.5 : 5)) { [weak self] in self?.loop() }
+    }
+
+    /// Navegadores donde también se miran los chats de claude.ai.
+    static let browsers = [
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
+        "company.thebrowser.Browser", "com.microsoft.edgemac", "com.brave.Browser", "org.mozilla.firefox",
+        "com.operasoftware.Opera", "com.vivaldi.Vivaldi",
+    ]
+
+    private func scan() {
+        var snap = Snapshot(isTrusted: AXIsProcessTrusted())
+        let claude = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleId).first
+        snap.isRunning = claude != nil
+        guard snap.isTrusted else {
+            report(snap)
+            return
+        }
+        if let claude { scanApp(claude, isClaude: true, into: &snap) }
+        for id in Self.browsers {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+                scanApp(app, isClaude: false, into: &snap)
+            }
+        }
+        report(snap)
+    }
+
+    private func scanApp(_ app: NSRunningApplication, isClaude: Bool, into snap: inout Snapshot) {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        if !enabledPIDs.contains(app.processIdentifier) {
+            // Electron y Chrome solo construyen su árbol accesible si se lo piden.
+            AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            enabledPIDs.insert(app.processIdentifier)
+        }
+
+        for window in children(root, attribute: kAXWindowsAttribute) {
+            var budget = isClaude ? 20000 : 4000
+            for area in webAreas(in: window, budget: &budget, nested: isClaude) {
+                guard let url = attr(area, "AXURL") as? URL ?? (attr(area, "AXURL") as? String).flatMap(URL.init(string:))
+                else { continue }
+                let path = url.path
+                // En los navegadores, solo las pestañas de claude.ai.
+                if !isClaude {
+                    guard let host = url.host, host == "claude.ai" || host.hasSuffix(".claude.ai") else { continue }
+                }
+
+                // El contexto de la sesión de Code que se ve.
+                if isClaude, path.hasPrefix("/epitaxy/") {
+                    var ctxBudget = 20000
+                    if let label = findLabel(area, budget: &ctxBudget, matching: { $0.lowercased().hasPrefix("contexto") || $0.lowercased().hasPrefix("context") }),
+                       let parsed = Self.parseContextLabel(label) {
+                        snap.context = SeenContext(localId: String(path.dropFirst("/epitaxy/".count)), used: parsed.used, window: parsed.window)
+                    }
+                }
+
+                // El botón de uso junto al cuadro de texto de Code:
+                // «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.»
+                var usageBudget = 20000
+                if let label = findUsageLabel(area, budget: &usageBudget),
+                   let usage = Self.parseUsageLabel(label) {
+                    snap.usage = usage
+                }
+
+                // La página de uso de Ajustes: se lee el porcentaje de cada límite.
+                if path.contains("usage") {
+                    var texts: [String] = []
+                    var inner = 6000
+                    collectTexts(area, into: &texts, budget: &inner)
+                    if let usage = Self.parseUsage(texts) { snap.usage = usage }
+                    continue
+                }
+
+                guard path.hasPrefix("/chat/") || path.hasPrefix("/new") || path.hasPrefix("/project/") else { continue }
+                var inner = 30000
+                if hasStopButton(area, budget: &inner) {
+                    let title = (attr(area, kAXTitleAttribute) as? String)
+                        .map { $0.replacingOccurrences(of: " - Claude", with: "") }
+                        .flatMap { $0.isEmpty || $0 == "Claude" ? nil : $0 } ?? "Chat"
+                    snap.active[url.path] = title
+                    if !isClaude { snap.sources[url.path] = app.bundleIdentifier }
+                }
+            }
+        }
+    }
+
+    private func report(_ snap: Snapshot) {
+        DispatchQueue.main.async { [weak self] in self?.onUpdate?(snap) }
+    }
+
+    private func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(e, name as CFString, &value) == .success ? value : nil
+    }
+
+    private func children(_ e: AXUIElement, attribute: String = kAXChildrenAttribute) -> [AXUIElement] {
+        (attr(e, attribute) as? [AXUIElement]) ?? []
+    }
+
+    /// Diagnóstico: las páginas que se ven en cada navegador abierto.
+    func debugBrowsers() -> String {
+        var out = "trusted: \(AXIsProcessTrusted())\n"
+        for id in Self.browsers {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+                let root = AXUIElementCreateApplication(app.processIdentifier)
+                AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+                func trace(_ e: AXUIElement, _ d: Int) {
+                    guard d < 9 else { return }
+                    let r = attr(e, kAXRoleAttribute) as? String ?? "?"
+                    let c = attr(e, "AXContents") as? [AXUIElement]
+                    out += String(repeating: " ", count: d) + r + " kids=\(children(e).count) contents=\(c?.count ?? -1)\n"
+                    for k in children(e) + (c ?? []) { trace(k, d + 1) }
+                }
+                if let w = children(root, attribute: kAXWindowsAttribute).first { trace(w, 0) }
+                for w in children(root, attribute: kAXWindowsAttribute) {
+                    var budget = 4000
+                    for a in webAreas(in: w, budget: &budget, nested: false) {
+                        out += "\(id) \(String(describing: attr(a, "AXURL"))) gastado=\(4000 - budget)\n"
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private func webAreas(in e: AXUIElement, budget: inout Int, nested: Bool = true) -> [AXUIElement] {
+        budget -= 1
+        guard budget > 0 else { return [] }
+        var found: [AXUIElement] = []
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == "AXWebArea" {
+            found.append(e)
+            // En Claude se sigue bajando (áreas anidadas); en un navegador, no hace falta.
+            if !nested { return found }
+        }
+        var kids = children(e)
+        // Safari guarda la página en «AXContents» de un grupo opaco, no en sus hijos.
+        if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" || role == "AXGroup" {
+            kids += (attr(e, "AXContents") as? [AXUIElement]) ?? []
+        }
+        for c in kids { found += webAreas(in: c, budget: &budget, nested: nested) }
+        return found
+    }
+
+    private static let stopWords = ["stop", "detener", "parar"]
+
+    private func hasStopButton(_ e: AXUIElement, budget: inout Int) -> Bool {
+        budget -= 1
+        guard budget > 0 else { return false }
+        if attr(e, kAXRoleAttribute) as? String == "AXButton" {
+            let label = [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute]
+                .compactMap { attr(e, $0) as? String }
+                .joined(separator: " ")
+                .lowercased()
+            if Self.stopWords.contains(where: { label.contains($0) }) { return true }
+            return false
+        }
+        // Las imágenes y el texto no tienen botones dentro.
+        if let role = attr(e, kAXRoleAttribute) as? String,
+           role == "AXStaticText" || role == "AXImage" { return false }
+        // El cuadro de escribir (donde está el botón) va al final: se mira primero.
+        for c in children(e).reversed() where hasStopButton(c, budget: &budget) { return true }
+        return false
+    }
+
+    private func findLabel(_ e: AXUIElement, budget: inout Int, matching: (String) -> Bool) -> String? {
+        budget -= 1
+        guard budget > 0 else { return nil }
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == "AXPopUpButton" || role == "AXButton" {
+            let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
+            return matching(label) ? label : nil
+        }
+        if role == "AXStaticText" || role == "AXImage" { return nil }
+        for c in children(e).reversed() {
+            if let found = findLabel(c, budget: &budget, matching: matching) { return found }
+        }
+        return nil
+    }
+
+    private func findUsageLabel(_ e: AXUIElement, budget: inout Int) -> String? {
+        budget -= 1
+        guard budget > 0 else { return nil }
+        let role = attr(e, kAXRoleAttribute) as? String
+        if role == "AXPopUpButton" || role == "AXButton" {
+            let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
+            let lower = label.lowercased()
+            if label.contains("%"), lower.hasPrefix("uso") || lower.hasPrefix("usage") || lower.contains("5 horas") || lower.contains("5-hour") {
+                return label
+            }
+            return nil
+        }
+        if role == "AXStaticText" || role == "AXImage" { return nil }
+        for c in children(e).reversed() {
+            if let found = findUsageLabel(c, budget: &budget) { return found }
+        }
+        return nil
+    }
+
+    /// «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.» o
+    /// «Uso: Semanal · todos los modelos: 39% y Se restablece el mar, 9:00 a.m.»
+    /// (Claude enseña el límite que más importa en cada momento).
+    static func parseUsageLabel(_ label: String) -> Usage? {
+        guard let r = label.range(of: #"(\d{1,3})\s?%"#, options: .regularExpression),
+              let used = Double(label[r].filter(\.isNumber))
+        else { return nil }
+        let lower = label.lowercased()
+        let isWeekly = lower.contains("seman") || lower.contains("week")
+
+        var reset: Date?
+        if let t = label.range(of: #"(\d{1,2}):(\d{2})\s*([ap])?\.?\s?m?\.?"#, options: [.regularExpression, .caseInsensitive]) {
+            let part = label[t].lowercased()
+            let nums = part.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+            if nums.count >= 2 {
+                var hour = nums[0] % 12
+                if part.contains("p") { hour += 12 } else if !part.contains("a") { hour = nums[0] }
+                let cal = Calendar.current
+                var comps = cal.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = hour; comps.minute = nums[1]
+                if var d = cal.date(from: comps) {
+                    // «el mar, 9:00»: el próximo martes a esa hora.
+                    let days = ["dom": 1, "lun": 2, "mar": 3, "mié": 4, "mie": 4, "jue": 5, "vie": 6, "sáb": 7, "sab": 7,
+                                "sun": 1, "mon": 2, "tue": 3, "wed": 4, "thu": 5, "fri": 6, "sat": 7]
+                    let before = String(lower[..<t.lowerBound])
+                    let words = before.split(whereSeparator: { !$0.isLetter })
+                    if let last = words.last.map(String.init), let wd = days[String(last.prefix(3))] {
+                        var c = cal.dateComponents([.hour, .minute], from: d)
+                        c.weekday = wd
+                        d = cal.nextDate(after: Date(), matching: c, matchingPolicy: .nextTime) ?? d
+                    } else if d < Date() {
+                        d = cal.date(byAdding: .day, value: 1, to: d) ?? d
+                    }
+                    reset = d
+                }
+            }
+        }
+        let window = Usage.Window(used: used, resetsAt: reset, measuredAt: Date())
+        return isWeekly
+            ? Usage(fiveHour: nil, weekly: window, updatedAt: Date())
+            : Usage(fiveHour: window, weekly: nil, updatedAt: Date())
+    }
+
+    private func collectTexts(_ e: AXUIElement, into texts: inout [String], budget: inout Int) {
+        budget -= 1
+        guard budget > 0 else { return }
+        for n in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let t = attr(e, n) as? String, !t.isEmpty { texts.append(t) }
+        }
+        for c in children(e) { collectTexts(c, into: &texts, budget: &budget) }
+    }
+
+    /// En la página de uso, el primer porcentaje es la sesión actual (5 horas)
+    /// y el siguiente, el límite semanal.
+    static func parseUsage(_ texts: [String]) -> Usage? {
+        let percents = texts.compactMap { t -> Double? in
+            guard let r = t.range(of: #"(\d{1,3})\s?%"#, options: .regularExpression) else { return nil }
+            return Double(t[r].filter(\.isNumber))
+        }
+        guard let first = percents.first else { return nil }
+        return Usage(
+            fiveHour: Usage.Window(used: first, resetsAt: nil),
+            weekly: percents.dropFirst().first.map { Usage.Window(used: $0, resetsAt: nil) },
+            updatedAt: Date()
+        )
+    }
+}
+
+struct Usage: Equatable {
+    struct Window: Equatable {
+        var used: Double
+        var resetsAt: Date?
+        /// Cuándo se midió este límite (la semana se mide menos a menudo).
+        var measuredAt: Date?
+    }
+    var fiveHour: Window?
+    var weekly: Window?
+    var updatedAt: Date
+}
+
+final class Store: ObservableObject {
+    @Published private(set) var sessions: [Session] = []
+    @Published var now = Date()
+    @Published var isHovering = false
+    @Published private(set) var islandSize = CGSize(width: 200, height: 32)
+    @Published private var dismissed: Set<String> = []
+    /// Tareas terminadas que ya has visto (se guardan entre aperturas).
+    @Published private var acknowledged = Set(UserDefaults.standard.stringArray(forKey: "reviewed") ?? [])
+
+    @Published private(set) var usage: Usage?
+    @Published private(set) var chatStatus = ChatWatcher.Snapshot()
+
+    private var trackers: [String: TranscriptTracker] = [:]
+    private var lastContext: [String: Int] = [:]
+    /// Sesión de Claude Code (CLI) → sesión de la app (`local_…`), del registro de Claude.
+    private var localIds: [String: String] = [:]
+    private var lastLogRead = Date.distantPast
+    private var previousPhases: [String: Phase] = [:]
+    @Published private(set) var today = DayStats()
+    @Published private(set) var hoverStartedAt: Date?
+    @Published private(set) var tiredUntil: Date?
+    private var wasNearLimit = false
+
+    // Ajustes (clic derecho en la isla).
+    @Published var approveFromIsland = Store.pref("approveFromIsland", true) { didSet { Store.save("approveFromIsland", approveFromIsland) } }
+    @Published var alwaysShowMascot = Store.pref("alwaysShowMascot", false) { didSet { Store.save("alwaysShowMascot", alwaysShowMascot) } }
+    @Published var hideInFullscreen = Store.pref("hideInFullscreen", true) { didSet { Store.save("hideInFullscreen", hideInFullscreen) } }
+    @Published var notifyDone = Store.pref("notifyDone", true) { didSet { Store.save("notifyDone", notifyDone) } }
+    @Published var notifyErrors = Store.pref("notifyErrors", true) { didSet { Store.save("notifyErrors", notifyErrors) } }
+
+    static func pref(_ key: String, _ fallback: Bool) -> Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? fallback }
+    static func save(_ key: String, _ value: Bool) { UserDefaults.standard.set(value, forKey: key) }
+
+    var knownContextWindow: Int? {
+        let v = UserDefaults.standard.integer(forKey: "contextWindow")
+        return v > 0 ? v : nil
+    }
+
+    /// ¿Hay algo en marcha? Para revisar la ventana de Claude más o menos a menudo.
+    var isBusy: Bool {
+        sessions.contains { $0.phase == .working || $0.phase == .waiting } || isHovering
+    }
+    private var chats: [String: Session] = [:]
+    private var timer: Timer?
+    private let chatWatcher = ChatWatcher()
+
+    func start() {
+        chatWatcher.onUpdate = { [weak self] snap in self?.applyChats(snap) }
+        chatWatcher.isBusy = { [weak self] in self?.isBusy ?? false }
+        chatWatcher.start()
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    func reportSize(_ size: CGSize) {
+        if size != islandSize { islandSize = size }
+    }
+
+    /// Sesiones que la isla muestra: en curso, esperando permiso, o terminadas
+    /// hace menos de dos horas y no descartadas.
+    var visible: [Session] {
+        sessions.filter { s in
+            switch s.phase {
+            case .working, .waiting: return true
+            case .done, .stopped:
+                guard !dismissed.contains(s.turnKey), let end = s.endedAt else { return false }
+                return now.timeIntervalSince(end) < 2 * 3600
+            case .idle: return false
+            }
+        }
+        .sorted { rank($0) != rank($1) ? rank($0) < rank($1) : ($0.turnStartedAt ?? .distantPast) > ($1.turnStartedAt ?? .distantPast) }
+    }
+
+    private func rank(_ s: Session) -> Int {
+        switch s.phase {
+        case .waiting: return 0
+        case .working: return 1
+        case .done, .stopped: return 2
+        case .idle: return 3
+        }
+    }
+
+    /// Lo que la isla recogida muestra a los lados del notch, o nada.
+    private let launchedAt = Date()
+
+    /// La mascota de la isla recogida, o nada si la isla se esconde: saluda al
+    /// abrir la app o una sesión, y avisa unos segundos de un error.
+    func mascot(for s: Session) -> MascotState {
+        s.mascot(now: now, isReviewed: acknowledged.contains(s.turnKey))
+    }
+
+    private var unreviewed: [Session] {
+        visible.filter { s in
+            guard s.isFinished, !acknowledged.contains(s.turnKey) else { return false }
+            let m = mascot(for: s)
+            return (m == .done && notifyDone) || (m == .error && notifyErrors)
+        }
+    }
+
+    var compactMascot: MascotState? {
+        // Un error o una tarea terminada se quedan hasta que pasas el ratón
+        // por la isla, aunque otra sesión siga trabajando.
+        let pending = unreviewed.map { mascot(for: $0) }
+        if notifyErrors, pending.contains(.error) || sessions.contains(where: { !$0.isFinished && mascot(for: $0) == .error }) { return .error }
+        if notifyDone, pending.contains(.done) { return .done }
+        if let t = tiredUntil, t > now { return .tired }
+        if let s = compactSession { return mascot(for: s) }
+        if now.timeIntervalSince(launchedAt) < 4 { return .waving }
+        if sessions.contains(where: { mascot(for: $0) == .waving }) { return .waving }
+        if alwaysShowMascot { return restingMascot }
+        return nil
+    }
+
+    /// La de la cabecera desplegada: dormida si no ha habido nada en 10 minutos.
+    var headerMascot: MascotState {
+        if let h = hoverStartedAt, now.timeIntervalSince(h) < 2 { return .waving }
+        if let m = compactMascot, m != restingMascot { return m }
+        if (usage?.fiveHour?.used ?? 0) >= 90 { return .tired }
+        return restingMascot
+    }
+
+    /// Sin nada en marcha: en reposo, o dormida tras 10 minutos.
+    private var restingMascot: MascotState {
+        let last = sessions.compactMap { $0.endedAt ?? $0.turnStartedAt }.max() ?? .distantPast
+        return now.timeIntervalSince(last) > 10 * 60 ? .sleeping : .idle
+    }
+
+    var compactSession: Session? {
+        if let s = visible.first(where: { $0.phase == .waiting || $0.phase == .working }) { return s }
+        return unreviewed.first
+    }
+
+    var activeCount: Int { visible.filter { $0.phase == .working || $0.phase == .waiting }.count }
+
+    var isExpanded: Bool {
+        isHovering
+    }
+
+    /// Tu respuesta a una petición de permiso: la recoge el hook que espera.
+    func respond(_ ask: PermissionAsk, allow: Bool) {
+        let dir = Paths.root.appendingPathComponent("responses", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let body = ["behavior": allow ? "allow" : "deny"]
+        if let data = try? JSONSerialization.data(withJSONObject: body) {
+            try? data.write(to: dir.appendingPathComponent("\(ask.id).json"), options: .atomic)
+        }
+    }
+
+    /// Abre en Claude justo esa sesión o ese chat.
+    func open(_ s: Session) {
+        acknowledgeFinished()
+        var link: String?
+        if s.isChat, let browser = s.browser,
+           let url = URL(string: "https://claude.ai" + s.id.dropFirst("chat:".count)),
+           let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser) {
+            NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
+        if s.isChat {
+            link = "claude://claude.ai" + s.id.dropFirst("chat:".count)
+        } else if let local = localIds[s.id] {
+            link = "claude://claude.ai/epitaxy/\(local)"
+        }
+        if let link, let url = URL(string: link), NSWorkspace.shared.open(url) { return }
+        openClaude()
+    }
+
+    func hoverChanged(_ on: Bool) {
+        hoverStartedAt = on ? Date() : nil
+    }
+
+    /// Cuenta en el resumen del día cada tarea que acaba.
+    private func recordFinished(_ list: [Session]) {
+        for s in list {
+            let before = previousPhases[s.id]
+            if let before, before == .working || before == .waiting, s.isFinished {
+                today = DayStats.add(tasks: 1, tokens: s.inputTokens + s.outputTokens, seconds: s.elapsed(now: now))
+            }
+            previousPhases[s.id] = s.phase
+        }
+        if today.day != DayStats.key(now) { today = DayStats.load() }
+    }
+
+    /// Lee del registro de Claude qué sesión de la app corresponde a cada una
+    /// de Claude Code (para abrirla directamente). Cada 20 s, solo el final.
+    private func readLocalIds() {
+        guard now.timeIntervalSince(lastLogRead) > 20 else { return }
+        lastLogRead = now
+        let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Claude/main.log")
+        guard let h = try? FileHandle(forReadingFrom: log) else { return }
+        defer { try? h.close() }
+        let end = (try? h.seekToEnd()) ?? 0
+        try? h.seek(toOffset: end > 3_000_000 ? end - 3_000_000 : 0)
+        guard let text = String(data: h.readDataToEndOfFile(), encoding: .utf8) else { return }
+        let regex = try? NSRegularExpression(pattern: "Mapping internal session (local_[0-9a-f-]+) to CLI session ([0-9a-f-]+)")
+        regex?.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { m, _, _ in
+            guard let m, let l = Range(m.range(at: 1), in: text), let c = Range(m.range(at: 2), in: text) else { return }
+            localIds[String(text[c])] = String(text[l])
+        }
+    }
+
+    func dismiss(_ s: Session) {
+        dismissed.insert(s.turnKey)
+    }
+
+    func acknowledgeFinished() {
+        let before = acknowledged.count
+        for s in sessions where s.isFinished { acknowledged.insert(s.turnKey) }
+        if acknowledged.count != before {
+            UserDefaults.standard.set(Array(acknowledged.suffix(200)), forKey: "reviewed")
+        }
+    }
+
+    /// Un chat aparece al empezar a responder y queda «terminado» cuando el
+    /// botón de detener desaparece.
+    private func applyChats(_ snap: ChatWatcher.Snapshot) {
+        if snap != chatStatus { chatStatus = snap }
+        if let ctx = snap.context { UserDefaults.standard.set(ctx.window, forKey: "contextWindow") }
+        if let seen = snap.usage { saveUsage(seen) }
+        let now = Date()
+        for (path, title) in snap.active {
+            if let existing = chats[path], existing.phase == .working {
+                chats[path]?.name = title
+                chats[path]?.browser = snap.sources[path]
+            } else {
+                chats[path] = Session(
+                    id: "chat:\(path)", name: title, phase: .working,
+                    turnStartedAt: now, endedAt: nil, summary: nil, waitingMessage: nil, isChat: true,
+                    browser: snap.sources[path]
+                )
+            }
+        }
+        for (path, chat) in chats where chat.phase == .working && snap.active[path] == nil {
+            // Si la app se cierra o se pierde el permiso, el chat cuenta como detenido.
+            chats[path]?.phase = snap.isRunning && snap.isTrusted ? .done : .stopped
+            chats[path]?.endedAt = now
+        }
+        chats = chats.filter { _, c in c.phase == .working || now.timeIntervalSince(c.endedAt ?? now) < 2 * 3600 }
+        refresh()
+    }
+
+    /// Guarda el uso (de la ventana de Claude), con la hora de renovación que
+    /// ya se conociera si la página no la da.
+    private func saveUsage(_ seen: Usage) {
+        let old = readUsage()
+        func entry(_ w: Usage.Window?, _ prev: Usage.Window?, measured: Date?) -> [String: Any]? {
+            guard let w else { return nil }
+            var e: [String: Any] = ["usedPercentage": w.used]
+            if let r = w.resetsAt ?? prev?.resetsAt { e["resetsAt"] = r.timeIntervalSince1970 }
+            if let m = measured { e["measuredAt"] = m.timeIntervalSince1970 }
+            return e
+        }
+        var obj: [String: Any] = ["updatedAt": seen.updatedAt.timeIntervalSince1970]
+        if let five = seen.fiveHour {
+            obj["five_hour"] = entry(five, old?.fiveHour, measured: seen.updatedAt)
+        } else {
+            obj["five_hour"] = entry(old?.fiveHour, old?.fiveHour, measured: old?.fiveHour?.measuredAt ?? old?.updatedAt)
+        }
+        if let weekly = seen.weekly {
+            obj["seven_day"] = entry(weekly, old?.weekly, measured: seen.updatedAt)
+        } else {
+            obj["seven_day"] = entry(old?.weekly, old?.weekly, measured: old?.weekly?.measuredAt ?? old?.updatedAt)
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: obj) {
+            try? data.write(to: Paths.usage, options: .atomic)
+        }
+    }
+
+    private func readUsage() -> Usage? {
+        guard let data = try? Data(contentsOf: Paths.usage),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return nil }
+        func window(_ key: String) -> Usage.Window? {
+            guard let w = obj[key] as? [String: Any], let used = (w["usedPercentage"] as? NSNumber)?.doubleValue
+            else { return nil }
+            let reset = (w["resetsAt"] as? Double).map(Date.init(timeIntervalSince1970:))
+            let measured = ((w["measuredAt"] ?? obj["updatedAt"]) as? Double).map(Date.init(timeIntervalSince1970:))
+            // Pasada la renovación, la ventana vuelve a empezar.
+            if let reset, reset < now { return Usage.Window(used: 0, resetsAt: nil, measuredAt: now) }
+            return Usage.Window(used: used, resetsAt: reset, measuredAt: measured)
+        }
+        return Usage(
+            fiveHour: window("five_hour"),
+            weekly: window("seven_day"),
+            updatedAt: Date(timeIntervalSince1970: obj["updatedAt"] as? Double ?? 0)
+        )
+    }
+
+    private func refresh() {
+        now = Date()
+        readLocalIds()
+        let freshUsage = readUsage()
+        if freshUsage != usage { usage = freshUsage }
+        // Al pasar del 90 % de las 5 horas, la mascota se cansa un momento.
+        let near = (usage?.fiveHour?.used ?? 0) >= 90
+        if near && !wasNearLimit { tiredUntil = now.addingTimeInterval(6) }
+        wasNearLimit = near
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: Paths.sessions, includingPropertiesForKeys: nil)) ?? []
+        var next: [Session] = []
+        var liveTrackers: Set<String> = []
+
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = obj["sessionId"] as? String
+            else { continue }
+
+            let updatedAt = (obj["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? .distantPast
+            // Estados viejos (una sesión cerrada sin aviso) se limpian solos.
+            if now.timeIntervalSince(updatedAt) > 24 * 3600 {
+                try? fm.removeItem(at: file)
+                continue
+            }
+
+            let cwd = obj["cwd"] as? String ?? ""
+            var session = Session(
+                id: id,
+                name: cwd.isEmpty ? "Claude" : (cwd as NSString).lastPathComponent,
+                phase: Phase(rawValue: obj["phase"] as? String ?? "") ?? .idle,
+                turnStartedAt: (obj["turnStartedAt"] as? Double).map(Date.init(timeIntervalSince1970:)),
+                endedAt: (obj["endedAt"] as? Double).map(Date.init(timeIntervalSince1970:)),
+                summary: obj["summary"] as? String,
+                waitingMessage: obj["waitingMessage"] as? String
+            )
+            session.activity = obj["activity"] as? String
+            if let ask = obj["permissionRequest"] as? [String: Any], let rid = ask["id"] as? String {
+                session.permission = PermissionAsk(id: rid, tool: ask["tool"] as? String ?? "", detail: ask["detail"] as? String ?? "")
+            }
+            session.greetedAt = (obj["greetedAt"] as? Double).map(Date.init(timeIntervalSince1970:))
+            session.errorAt = (obj["errorAt"] as? Double).map(Date.init(timeIntervalSince1970:))
+
+            if session.turnStartedAt != nil, let path = obj["transcriptPath"] as? String {
+                let key = session.turnKey
+                let tracker: TranscriptTracker
+                if let existing = trackers[id], existing.turnKey == key {
+                    tracker = existing
+                } else {
+                    tracker = TranscriptTracker(path: path, turnKey: key, offset: (obj["turnOffset"] as? NSNumber)?.int64Value ?? 0)
+                    trackers[id] = tracker
+                }
+                liveTrackers.insert(id)
+                if session.phase != .idle { tracker.poll() }
+                session.inputTokens = tracker.inputTokens
+                session.outputTokens = tracker.outputTokens
+                if session.summary == nil, session.isFinished { session.summary = tracker.lastText }
+                if let ctx = tracker.lastContext { lastContext[id] = ctx }
+
+                // Un turno interrumpido (Esc) no lanza Stop: se detecta en el transcript.
+                if session.phase == .working || session.phase == .waiting {
+                    let quietFor = now.timeIntervalSince(max(tracker.lastModified ?? updatedAt, updatedAt))
+                    if tracker.isInterrupted || quietFor > 30 * 60 {
+                        session.phase = .stopped
+                        session.endedAt = tracker.lastModified ?? now
+                    }
+                }
+            }
+            next.append(session)
+        }
+
+        trackers = trackers.filter { liveTrackers.contains($0.key) }
+
+        // Contexto: el que enseña Claude para la sesión que tienes delante, o
+        // el de la última respuesta del transcript con el tamaño de ventana visto.
+        for i in next.indices {
+            let id = next[i].id
+            if let local = localIds[id], let seen = chatStatus.context, seen.localId == local {
+                next[i].contextTokens = seen.used
+                next[i].contextWindow = seen.window
+            } else if let ctx = lastContext[id] {
+                next[i].contextTokens = ctx
+                next[i].contextWindow = knownContextWindow
+            }
+        }
+
+        next.append(contentsOf: chats.values)
+        next.sort { $0.id < $1.id }
+
+        recordFinished(next)
+
+
+        if next != sessions { sessions = next }
+    }
+}
+
+// MARK: - Formato (es-ES)
+
+func formatElapsed(_ t: TimeInterval) -> String {
+    let s = Int(t)
+    if s < 60 { return "\(s) s" }
+    let m = s / 60
+    if m < 60 { return String(format: "%d:%02d", m, s % 60) }
+    return String(format: "%d h %02d min", m / 60, m % 60)
+}
+
+func timeString(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f.string(from: d)
+}
+
+func formatDuration(_ t: TimeInterval) -> String {
+    let m = Int(t / 60)
+    if m < 60 { return "\(m) min" }
+    return "\(m / 60) h \(String(format: "%02d", m % 60)) min"
+}
+
+func formatAge(_ t: TimeInterval) -> String {
+    let m = Int(t / 60)
+    if m < 60 { return "\(m) min" }
+    let h = m / 60
+    if h < 24 { return "\(h) h" }
+    return "\(h / 24) d"
+}
+
+func formatTokens(_ n: Int) -> String {
+    func comma(_ v: Double, _ digits: Int) -> String {
+        String(format: "%.\(digits)f", v).replacingOccurrences(of: ".", with: ",")
+    }
+    if n < 1000 { return "\(n)" }
+    if n < 1_000_000 { return "\(comma(Double(n) / 1000, n < 10_000 ? 1 : 0)) k" }
+    return "\(comma(Double(n) / 1_000_000, 1)) M"
+}
+
+func firstSentences(_ text: String, limit: Int = 180) -> String {
+    var plain = text
+    for pattern in ["```[\\s\\S]*?```", "\\[([^\\]]*)\\]\\([^)]*\\)", "[#>*_`|]+", "\\s+"] {
+        let template = pattern.hasPrefix("\\[") ? "$1" : " "
+        plain = plain.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+    }
+    plain = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+    return plain.count > limit ? String(plain.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" : plain
+}
+
+// MARK: - Vistas
+
+/// La silueta de la isla: arriba recta y pegada al borde de la pantalla, con
+/// dos pequeñas curvas hacia fuera como las del notch, y las esquinas de abajo
+/// redondeadas.
+struct IslandShape: Shape {
+    var bottomRadius: CGFloat
+    var ear: CGFloat = 6
+
+    var animatableData: CGFloat {
+        get { bottomRadius }
+        set { bottomRadius = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        let r = min(bottomRadius, (w - 2 * ear) / 2, h - ear)
+        var p = Path()
+        p.move(to: CGPoint(x: 0, y: 0))
+        p.addQuadCurve(to: CGPoint(x: ear, y: ear), control: CGPoint(x: ear, y: 0))
+        p.addLine(to: CGPoint(x: ear, y: h - r))
+        p.addQuadCurve(to: CGPoint(x: ear + r, y: h), control: CGPoint(x: ear, y: h))
+        p.addLine(to: CGPoint(x: w - ear - r, y: h))
+        p.addQuadCurve(to: CGPoint(x: w - ear, y: h - r), control: CGPoint(x: w - ear, y: h))
+        p.addLine(to: CGPoint(x: w - ear, y: ear))
+        p.addQuadCurve(to: CGPoint(x: w, y: 0), control: CGPoint(x: w - ear, y: 0))
+        p.closeSubpath()
+        return p
+    }
+}
+
+extension Color {
+    /// Azul marino, aclarado lo justo para leerse sobre el negro de la isla.
+    static let claude = Color(red: 0.36, green: 0.52, blue: 0.86)
+}
+
+/// El símbolo de Claude: una estrella de rayos finos. Gira despacio mientras
+/// trabaja.
+struct ClaudeMark: View {
+    var size: CGFloat = 13
+    var isActive = false
+
+    /// El logo de Claude (Resources/claude-logo.png) como plantilla, pintado en
+    /// azul marino. Si faltara el archivo, la estrella dibujada.
+    private static let image: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "claude-logo", withExtension: "png"),
+              let img = NSImage(contentsOf: url) else { return nil }
+        img.isTemplate = true
+        return img
+    }()
+
+    @ViewBuilder private var logo: some View {
+        if let image = Self.image {
+            Image(nsImage: image)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .foregroundStyle(Color.claude)
+        } else {
+            StarShape().fill(Color.claude)
+        }
+    }
+
+    var body: some View {
+        TimelineView(.animation(paused: !isActive)) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            logo
+                .frame(width: size, height: size)
+                .rotationEffect(.degrees(isActive ? (t * 40).truncatingRemainder(dividingBy: 360) : 0))
+        }
+    }
+}
+
+/// El símbolo de Claude: rayos gruesos de largo irregular que salen de un
+/// centro estrecho, con las puntas romas.
+struct StarShape: Shape {
+    var rays: Int = 11
+
+    private static let lengths: [CGFloat] = [1.0, 0.82, 0.94, 0.76, 0.98, 0.85, 0.9, 0.74, 1.0, 0.8, 0.92]
+    private static let jitter: [Double] = [0, 0.05, -0.04, 0.03, -0.02, 0.06, -0.05, 0.02, 0.04, -0.03, 0.01]
+
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let r = min(rect.width, rect.height) / 2
+        var p = Path()
+        for i in 0..<rays {
+            let a = (Double(i) + Self.jitter[i % Self.jitter.count]) / Double(rays) * 2 * .pi - .pi / 2
+            let len = r * Self.lengths[i % Self.lengths.count]
+            let baseHalf = r * 0.035, tipHalf = r * 0.095
+            let dir = CGPoint(x: cos(a), y: sin(a)), nrm = CGPoint(x: -sin(a), y: cos(a))
+            func pt(_ d: CGFloat, _ w: CGFloat) -> CGPoint {
+                CGPoint(x: c.x + dir.x * d + nrm.x * w, y: c.y + dir.y * d + nrm.y * w)
+            }
+            p.move(to: pt(r * 0.12, -baseHalf))
+            p.addLine(to: pt(len - tipHalf, -tipHalf))
+            p.addQuadCurve(to: pt(len - tipHalf, tipHalf), control: pt(len + tipHalf * 0.4, 0))
+            p.addLine(to: pt(r * 0.12, baseHalf))
+            p.closeSubpath()
+        }
+        p.addEllipse(in: CGRect(x: c.x - r * 0.15, y: c.y - r * 0.15, width: r * 0.3, height: r * 0.3))
+        return p
+    }
+}
+
+// MARK: - Mascota
+
+/// Lo que hace la mascota: los cuatro estados originales.
+enum MascotState: Equatable {
+    case idle, thinking, reading, writing
+    case commanding, waving, sleeping, error
+    case done, asking, tired
+}
+
+/// La mascota de Claude en píxeles (12 × 10), con su animación para cada
+/// estado. Colores originales: coral, ojos negros, papel blanco, lápiz amarillo.
+struct Mascot: View {
+    var state: MascotState
+    var pixel: CGFloat = 1.75
+
+    static let cols = 12, rows = 10
+    private static let tick = 0.18
+
+    var body: some View {
+        TimelineView(.periodic(from: .distantPast, by: Self.tick)) { context in
+            let frame = Int(context.date.timeIntervalSinceReferenceDate / Self.tick)
+            let grid = Self.sprite(state, frame: frame)
+            Canvas { gc, _ in
+                for (r, row) in grid.enumerated() {
+                    for (c, ch) in row.enumerated() {
+                        guard let color = Self.color(ch) else { continue }
+                        // Un poco de solape para que no se vean juntas entre píxeles.
+                        var size = CGSize(width: pixel + 0.4, height: pixel + 0.4)
+                        var origin = CGPoint(x: CGFloat(c) * pixel, y: CGFloat(r) * pixel)
+                        if ch == "d" || ch == "z" { // puntos y zetas, más pequeños
+                            size = CGSize(width: pixel * 0.6, height: pixel * 0.6)
+                            origin.x += pixel * 0.2
+                            origin.y += pixel * 0.4
+                        } else if ch == "e" { // ojos cerrados: una raya
+                            size = CGSize(width: pixel + 0.4, height: pixel * 0.4)
+                            origin.y += pixel * 0.5
+                        }
+                        gc.fill(Path(CGRect(origin: origin, size: size)), with: .color(color))
+                    }
+                }
+            }
+        }
+        .frame(width: CGFloat(Self.cols) * pixel, height: CGFloat(Self.rows) * pixel)
+        .accessibilityLabel("Claude")
+    }
+
+    static func color(_ ch: Character) -> Color? {
+        switch ch {
+        case "X", "d": return Color(red: 0.851, green: 0.467, blue: 0.341) // coral
+        case "L": return Color(red: 0.851, green: 0.467, blue: 0.341)
+        case "E", "K", "e": return .black
+        case "G": return Color(white: 0.32)          // marco del terminal
+        case "T": return Color(white: 0.92)          // texto del terminal
+        case "z": return Color(white: 0.85)          // las zetas de dormir
+        case "R": return Color(red: 1.0, green: 0.27, blue: 0.23) // rojo del sistema
+        case "V": return Color(red: 0.19, green: 0.82, blue: 0.35) // verde del sistema
+        case "O": return Color(red: 1.0, green: 0.62, blue: 0.04)  // naranja del sistema
+        case "B": return Color(red: 0.39, green: 0.82, blue: 1.0)  // la gota de sudor
+        case "W": return Color(red: 0.98, green: 0.97, blue: 0.94)
+        case "Y": return Color(red: 0.93, green: 0.66, blue: 0.22)
+        default: return nil
+        }
+    }
+
+    static func sprite(_ state: MascotState, frame f: Int) -> [[Character]] {
+        var g = Array(repeating: Array(repeating: Character("."), count: cols), count: rows)
+        func set(_ r: Int, _ c: Int, _ ch: Character) {
+            guard (0..<rows).contains(r), (0..<cols).contains(c) else { return }
+            g[r][c] = ch
+        }
+        func fill(_ r: ClosedRange<Int>, _ c: ClosedRange<Int>, _ ch: Character) {
+            for y in r { for x in c { set(y, x, ch) } }
+        }
+
+        // Terminado: celebra con los brazos arriba y un tick verde encima.
+        if state == .done {
+            fill(3...8, 2...9, "X")
+            set(4, 3, "E"); set(4, 8, "E")
+            if (f / 2) % 2 == 0 {
+                // Brazos en alto, en diagonal.
+                set(4, 1, "X"); set(3, 0, "X"); set(2, 0, "X")
+                set(4, 10, "X"); set(3, 11, "X"); set(2, 11, "X")
+            } else {
+                fill(5...6, 0...1, "X"); fill(5...6, 10...11, "X")
+            }
+            for c in [2, 4, 7, 9] { set(9, c, "X") }
+            if f % 8 != 7 || f < 8 {
+                set(1, 4, "V"); set(2, 5, "V"); set(1, 6, "V"); set(0, 7, "V")
+            }
+            return g
+        }
+
+        // El cuerpo: 8 de ancho y 6 de alto.
+        fill(2...7, 2...9, "X")
+
+        switch state {
+        case .idle, .thinking:
+            fill(5...6, 0...1, "X")
+            fill(5...6, 10...11, "X")
+            for c in [2, 4, 7, 9] { fill(8...9, c...c, "X") }
+
+            if state == .idle {
+                // Parpadea de vez en cuando.
+                if f % 26 != 0 { set(3, 3, "E"); set(3, 8, "E") }
+            } else {
+                // Mira a un lado y a otro, con los puntos de pensar encima.
+                let look = (f / 7) % 2
+                set(3, 3 + look, "E"); set(3, 7 + look, "E")
+                let dots = (f / 3) % 4
+                for i in 0..<dots { set(0, 4 + i * 2, "d") }
+            }
+
+        case .commanding:
+            // Tecleando en un terminal: el prompt, el comando que crece y el
+            // cursor que parpadea; los brazos suben y bajan por turnos.
+            set(3, 4, "E"); set(3, 8, "E")
+            let up = (f / 2) % 2
+            fill((5 + up)...(5 + up), 0...1, "X")
+            fill((6 - up)...(6 - up), 10...11, "X")
+            fill(5...9, 1...10, "G")
+            fill(6...8, 2...9, "K")
+            set(6, 2, "L")                     // el prompt
+            let typed = min(f % 14, 6)
+            if typed > 0 { fill(6...6, 4...(3 + typed), "T") }
+            if f % 14 > 8 { fill(7...7, 2...6, "G") }  // la salida del comando
+            if (f / 2) % 2 == 0 { set(typed < 6 ? 6 : 8, typed < 6 ? 4 + typed : 2, "T") }
+
+        case .waving:
+            // Saluda con el brazo derecho en alto.
+            set(3, 3, "E"); set(3, 8, "E")
+            fill(5...6, 0...1, "X")
+            for c in [2, 4, 7, 9] { fill(8...9, c...c, "X") }
+            if (f / 2) % 2 == 0 {
+                set(4, 10, "X"); set(3, 11, "X"); set(2, 11, "X")
+            } else {
+                set(4, 10, "X"); set(3, 10, "X"); set(2, 10, "X"); set(1, 11, "X")
+            }
+
+        case .sleeping:
+            // Más baja y con los ojos cerrados; las zetas suben.
+            fill(2...2, 2...9, ".")
+            fill(6...7, 0...1, "X")
+            fill(6...7, 10...11, "X")
+            for c in [2, 4, 7, 9] { set(8, c, "X") }
+            set(4, 3, "e"); set(4, 8, "e")
+            let step = (f / 4) % 4
+            let zs = [(2, 10), (1, 11), (0, 10)]
+            for i in 0..<min(step, 3) { set(zs[i].0, zs[i].1, "z") }
+
+        case .done:
+            break
+
+        case .tired:
+            // Agotada: ojos entornados, brazos caídos y una gota de sudor.
+            set(3, 3, "e"); set(3, 8, "e")
+            fill(6...7, 0...1, "X")
+            fill(6...7, 10...11, "X")
+            for c in [2, 4, 7, 9] { set(8, c, "X"); set(9, c, "X") }
+            let drop = (f / 3) % 4
+            set(1 + drop, 11, "B")
+            if drop == 3 { set(4, 11, ".") }
+
+        case .error, .asking:
+            // Ojos abiertos, brazos arriba y una exclamación que parpadea: roja
+            // si hay un error, naranja si espera tu permiso.
+            set(3, 3, "E"); set(3, 8, "E")
+            fill(3...4, 0...1, "X")
+            fill(5...6, 10...10, "X")
+            for c in [2, 4, 7, 9] { fill(8...9, c...c, "X") }
+            let mark: Character = state == .error ? "R" : "O"
+            if f % 4 != 3 {
+                fill(0...1, 11...11, mark)
+                set(3, 11, mark)
+            }
+
+        case .reading:
+            // Ojos abajo, recorriendo las líneas; el libro abierto delante.
+            let look = (f / 5) % 2
+            set(3, 3 + look, "E"); set(3, 7 + look, "E")
+            fill(6...7, 1...1, "X")
+            fill(6...7, 10...10, "X")
+            fill(5...9, 2...9, "K")
+            fill(6...8, 3...4, "W")
+            fill(6...8, 7...8, "W")
+            let row = 6 + (f / 6) % 3
+            fill(row...row, 3...4, "L")
+            fill(row...row, 7...8, "L")
+
+        case .writing:
+            // Ojos en el papel; la línea crece y el lápiz la sigue.
+            set(3, 4, "E"); set(3, 8, "E")
+            fill(6...7, 1...1, "X")
+            fill(6...7, 10...10, "X")
+            fill(5...9, 2...9, "K")
+            fill(6...8, 3...8, "W")
+            let p = f % 16
+            let first = min(p, 6), second = max(0, min(p - 8, 4))
+            if first > 0 { fill(6...6, 3...(2 + first), "L") }
+            if second > 0 { fill(8...8, 3...(2 + second), "L") }
+            let (pr, pc) = p < 8 ? (6, 3 + first) : (8, 3 + second)
+            set(pr, min(pc, 9), "Y")
+            set(pr - 1, min(pc + 1, 10), "Y")
+        }
+        return g
+    }
+}
+
+/// El estado a la derecha del notch: rosca, tick o aviso de permiso.
+struct CompactStatus: View {
+    let phase: Phase
+
+    var body: some View {
+        switch phase {
+        case .working:
+            Spinner(size: 13)
+        case .waiting:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.orange)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.claude)
+                .transition(.scale.combined(with: .opacity))
+        case .stopped, .idle:
+            EmptyView()
+        }
+    }
+}
+
+struct Spinner: View {
+    var size: CGFloat = 14
+
+    var body: some View {
+        // TimelineView en vez de @State: gira una vuelta cada 0,9 s.
+        TimelineView(.animation) { context in
+            let t = context.date.timeIntervalSinceReferenceDate
+            Circle()
+                .trim(from: 0, to: 0.72)
+                .stroke(Color.claude, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .frame(width: size - 2, height: size - 2)
+                .rotationEffect(.degrees(t.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
+                .frame(width: size, height: size)
+        }
+    }
+}
+
+struct StatusIcon: View {
+    let phase: Phase
+    var size: CGFloat = 14
+
+    var body: some View {
+        switch phase {
+        case .working:
+            Spinner(size: size)
+        case .waiting:
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(.orange)
+                .symbolEffect(.pulse)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(.green)
+        case .stopped, .idle:
+            Image(systemName: "stop.circle.fill")
+                .font(.system(size: size, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct TokenLabel: View {
+    let input: Int
+    let output: Int
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Label(formatTokens(input), systemImage: "arrow.up")
+            Label(formatTokens(output), systemImage: "arrow.down")
+        }
+        .labelStyle(TightLabel())
+        .font(.system(size: 11, weight: .medium).monospacedDigit())
+        .foregroundStyle(.secondary)
+    }
+}
+
+struct TightLabel: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 2) {
+            configuration.icon.font(.system(size: 9, weight: .bold))
+            configuration.title
+        }
+    }
+}
+
+struct SessionRow: View {
+    @ObservedObject var store: Store
+    let session: Session
+
+    private var statusText: String {
+        switch session.phase {
+        case .working: return session.isChat ? "Respondiendo" : "Trabajando"
+        case .waiting: return "Necesita tu permiso"
+        case .done: return session.isChat ? "Respondido" : "Terminada"
+        case .stopped: return "Detenida"
+        case .idle: return ""
+        }
+    }
+
+    private var detail: String? {
+        switch session.phase {
+        case .waiting: return session.waitingMessage
+        case .done, .stopped: return session.summary.map { firstSentences($0) }
+        default: return nil
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Mascot(state: session.mascot(now: store.now), pixel: 1.5)
+                .frame(width: 18, height: 15)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(session.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Text(statusText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(session.phase == .waiting ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                }
+                if let ask = session.permission, store.approveFromIsland {
+                    PermissionPrompt(store: store, ask: ask)
+                }
+                HStack {
+                    if session.permission == nil || !store.approveFromIsland, let detail, !detail.isEmpty {
+                        Text(detail)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if session.isChat {
+                        Label(session.browser == nil ? "Chat" : "Chat web", systemImage: session.browser == nil ? "bubble.left" : "safari")
+                            .labelStyle(TightLabel())
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        if let pct = session.contextPercent {
+                            Text("Contexto \(pct) %")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(pct >= 92 ? Color.red : pct >= 85 ? Color.orange : Color.secondary)
+                                .help("Al acercarse al 92 % la sesión se compacta")
+                        }
+                        TokenLabel(input: session.inputTokens, output: session.outputTokens)
+                    }
+                }
+            }
+            if session.isFinished {
+                Button {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { store.dismiss(session) }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .background(Circle().fill(.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+                .help("Quitar")
+            }
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.06)))
+        .contentShape(Rectangle())
+        .onTapGesture { store.open(session) }
+        .help("Abrir en Claude")
+    }
+}
+
+extension Text {
+    /// Un botón en cápsula, como los de las notificaciones de macOS.
+    func pill(fill: Color, text: Color) -> some View {
+        self.font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(text)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(fill))
+            .contentShape(Capsule())
+    }
+}
+
+/// Aprobar o denegar desde la isla: el comando entero a la vista y dos botones.
+struct PermissionPrompt: View {
+    @ObservedObject var store: Store
+    let ask: PermissionAsk
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(ask.tool)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.orange)
+            if !ask.detail.isEmpty {
+                Text(ask.detail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(7)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.black.opacity(0.5)))
+            }
+            HStack(spacing: 8) {
+                Spacer()
+                Button { store.respond(ask, allow: false) } label: {
+                    Text("Denegar").pill(fill: .white.opacity(0.14), text: .white)
+                }
+                .buttonStyle(.plain)
+                Button { store.respond(ask, allow: true) } label: {
+                    Text("Permitir").pill(fill: Color(red: 0.851, green: 0.467, blue: 0.341), text: .white)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 2)
+    }
+}
+
+/// El uso de los límites del plan: la ventana de 5 horas y la semana.
+struct UsageView: View {
+    let usage: Usage?
+    let now: Date
+
+    var body: some View {
+        HStack(spacing: 14) {
+            meter(title: "5 horas", window: usage?.fiveHour)
+            meter(title: "Semana", window: usage?.weekly)
+        }
+        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.06)))
+    }
+
+    private func meter(title: String, window: Usage.Window?) -> some View {
+        let used = min(max(window?.used ?? 0, 0), 100)
+        let tint: Color = used >= 90 ? .red : used >= 70 ? .orange : .green
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text(window.map { "\(Int($0.used.rounded())) %" } ?? "—")
+                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(window == nil ? Color.secondary : tint)
+            }
+            // Barra propia: ProgressView no toma el color en este panel.
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.12))
+                    Capsule().fill(tint).frame(width: max(4, g.size.width * used / 100))
+                        .opacity(window == nil ? 0 : 1)
+                }
+            }
+            .frame(height: 5)
+            Text(caption(window))
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func caption(_ window: Usage.Window?) -> String {
+        guard let window else { return "Sin datos todavía" }
+        if let m = window.measuredAt, now.timeIntervalSince(m) > 10 * 60 {
+            return "Medido hace \(formatAge(now.timeIntervalSince(m)))"
+        }
+        guard let reset = window.resetsAt else { return "Renovado" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "es_ES")
+        f.dateFormat = Calendar.current.isDate(reset, inSameDayAs: now) ? "'Se renueva a las' HH:mm" : "'Se renueva el' EEEE HH:mm"
+        return f.string(from: reset)
+    }
+}
+
+func openClaude() {
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.anthropic.claudefordesktop") {
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+struct IslandView: View {
+    @ObservedObject var store: Store
+    let notch: CGSize
+
+    private let side: CGFloat = 30
+    private let expandedWidth: CGFloat = 470
+
+    private enum Mode: Equatable { case hidden, compact, expanded }
+
+    private var mode: Mode {
+        if store.isExpanded { return .expanded }
+        return store.compactMascot == nil ? .hidden : .compact
+    }
+
+    var body: some View {
+        island
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .environment(\.colorScheme, .dark)
+            .animation(.spring(response: 0.42, dampingFraction: 0.8), value: mode)
+            .animation(.spring(response: 0.42, dampingFraction: 0.8), value: store.visible.map(\.turnKey))
+    }
+
+    private var island: some View {
+        content
+            .padding(.horizontal, 6) // las "orejas" de la silueta
+            .background(.black)
+            .clipShape(IslandShape(bottomRadius: mode == .expanded ? 24 : notch.height / 2.4))
+            .shadow(color: .black.opacity(mode == .expanded ? 0.35 : 0), radius: 18, y: 8)
+            .background(GeometryReader { g in
+                Color.clear
+                    .onAppear { store.reportSize(g.size) }
+                    .onChange(of: g.size) { _, size in store.reportSize(size) }
+            })
+            .contextMenu {
+                Toggle("Aprobar permisos desde la isla", isOn: $store.approveFromIsland)
+                Toggle("Avisar al terminar una tarea", isOn: $store.notifyDone)
+                Toggle("Avisar de errores", isOn: $store.notifyErrors)
+                Toggle("Mostrar siempre la mascota", isOn: $store.alwaysShowMascot)
+                Toggle("Ocultar en pantalla completa", isOn: $store.hideInFullscreen)
+                Divider()
+                Toggle("Abrir al iniciar sesión", isOn: Binding(
+                    get: { SMAppService.mainApp.status == .enabled },
+                    set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+                ))
+                Divider()
+                Button("Salir de Claude Island") { NSApp.terminate(nil) }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch mode {
+        case .hidden:
+            Color.clear.frame(width: notch.width, height: notch.height)
+        case .compact:
+            compact
+        case .expanded:
+            expanded
+        }
+    }
+
+    /// Recogida: el símbolo de Claude a la izquierda del notch y, a la derecha,
+    /// la rosca mientras trabaja o el tick al terminar. Nada de texto.
+    private var compact: some View {
+        let s = store.compactSession
+        return HStack(spacing: 0) {
+            Mascot(state: store.compactMascot ?? .idle, pixel: 2)
+                .frame(width: side)
+            Color.clear.frame(width: notch.width)
+            Color.clear.frame(width: side)
+        }
+        .frame(height: notch.height)
+        .transition(.opacity)
+    }
+
+    private var expanded: some View {
+        let rows = store.visible
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Mascot(state: store.headerMascot, pixel: 1.4)
+                Text("Claude")
+                    .font(.system(size: 13, weight: .semibold, design: .serif))
+                    .foregroundStyle(.white)
+                Spacer()
+            }
+            .frame(height: notch.height)
+            .padding(.horizontal, 4)
+
+            UsageView(usage: store.usage, now: store.now)
+
+            if let five = store.usage?.fiveHour, five.used >= 90 {
+                Label {
+                    Text(five.resetsAt.map { "Queda poco del límite de 5 horas · se renueva a las \(timeString($0))" } ?? "Queda poco del límite de 5 horas")
+                } icon: {
+                    Image(systemName: "battery.25percent")
+                }
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 4)
+            }
+
+            if store.today.tasks > 0 {
+                Text("Hoy · \(store.today.tasks) \(store.today.tasks == 1 ? "tarea" : "tareas") · \(formatTokens(store.today.tokens)) tokens · \(formatDuration(store.today.seconds))")
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+            }
+
+            if store.chatStatus.isRunning && !store.chatStatus.isTrusted {
+                Button {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                        Text("Permite Accesibilidad para ver también los chats")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                    }
+                    .font(.system(size: 11.5))
+                    .padding(.vertical, 7)
+                    .padding(.horizontal, 10)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if rows.isEmpty {
+                Text("No hay tareas en curso")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+            } else {
+                ForEach(rows.prefix(5)) { s in
+                    SessionRow(store: store, session: s)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+                if rows.count > 5 {
+                    Text("y \(rows.count - 5) más")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
+        .frame(width: expandedWidth)
+        .transition(.opacity)
+    }
+}
+
+// MARK: - Ventana
+
+final class IslandPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let store = Store()
+    private var panel: IslandPanel!
+    private var hoverTimer: Timer?
+    private var leftAt: Date?
+    private let panelSize = CGSize(width: 640, height: 520)
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let screen = targetScreen()
+        panel = IslandPanel(
+            contentRect: frame(on: screen),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.ignoresMouseEvents = true
+        panel.isMovable = false
+        installContent(on: screen)
+        panel.orderFrontRegardless()
+
+        store.start()
+        hoverTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            self?.trackPointer()
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            let screen = self.targetScreen()
+            self.panel.setFrame(self.frame(on: screen), display: true)
+            self.installContent(on: screen)
+        }
+    }
+
+    private func installContent(on screen: NSScreen) {
+        panel.contentView = NSHostingView(rootView: IslandView(store: store, notch: notchSize(of: screen)))
+    }
+
+    private func targetScreen() -> NSScreen {
+        NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.main ?? NSScreen.screens[0]
+    }
+
+    private func notchSize(of screen: NSScreen) -> CGSize {
+        let top = screen.safeAreaInsets.top
+        if top > 0, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            return CGSize(width: screen.frame.width - left.width - right.width, height: top)
+        }
+        // Sin notch: una isla del alto de la barra de menús.
+        return CGSize(width: 190, height: NSStatusBar.system.thickness)
+    }
+
+    private func frame(on screen: NSScreen) -> NSRect {
+        NSRect(
+            x: screen.frame.midX - panelSize.width / 2,
+            y: screen.frame.maxY - panelSize.height,
+            width: panelSize.width,
+            height: panelSize.height
+        )
+    }
+
+    /// La ventana es transparente y deja pasar el ratón salvo sobre la isla.
+    /// ¿La app de delante ocupa la pantalla entera (pantalla completa)?
+    private func isFullscreenAppInFront() -> Bool {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        let screen = targetScreen().frame
+        return list.contains { w in
+            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+            else { return false }
+            return abs((b["Width"] ?? 0) - screen.width) < 1 && abs((b["Height"] ?? 0) - screen.height) < 1
+        }
+    }
+
+    private var lastFullscreenCheck = Date.distantPast
+    private var isHiddenForFullscreen = false
+
+    private func trackPointer() {
+        if Date().timeIntervalSince(lastFullscreenCheck) > 1 {
+            lastFullscreenCheck = Date()
+            let hide = store.hideInFullscreen && isFullscreenAppInFront()
+            if hide != isHiddenForFullscreen {
+                isHiddenForFullscreen = hide
+                NSAnimationContext.runAnimationGroup { $0.duration = 0.25; panel.animator().alphaValue = hide ? 0 : 1 }
+            }
+        }
+        if isHiddenForFullscreen {
+            panel.ignoresMouseEvents = true
+            return
+        }
+        let size = store.islandSize
+        let f = panel.frame
+        let rect = NSRect(x: f.midX - size.width / 2, y: f.maxY - size.height, width: size.width, height: size.height)
+            .insetBy(dx: -2, dy: -2)
+        let inside = rect.contains(NSEvent.mouseLocation)
+        panel.ignoresMouseEvents = !inside
+
+        if inside {
+            leftAt = nil
+            if !store.isHovering {
+                store.isHovering = true
+                store.hoverChanged(true)
+                store.acknowledgeFinished()
+            }
+        } else if store.isHovering {
+            if let leftAt {
+                if Date().timeIntervalSince(leftAt) > 0.25 {
+                    store.isHovering = false
+                    store.hoverChanged(false)
+                    self.leftAt = nil
+                }
+            } else {
+                leftAt = Date()
+            }
+        }
+    }
+}
+
+// MARK: - Diagnóstico
+
+/// Vuelca el árbol accesible de Claude Desktop a un archivo, para ajustar la
+/// detección. Se lanza con `open -n "Claude Island.app" --args debug-ax`.
+func runDebugAX() -> Never {
+    var out = "trusted: \(AXIsProcessTrusted())\n"
+    func attr(_ e: AXUIElement, _ n: String) -> AnyObject? {
+        var v: AnyObject?
+        return AXUIElementCopyAttributeValue(e, n as CFString, &v) == .success ? v : nil
+    }
+    let target = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : ChatWatcher.bundleId
+    if let app = NSRunningApplication.runningApplications(withBundleIdentifier: target).first {
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        Thread.sleep(forTimeInterval: 1.5)
+        var count = 0
+        func walk(_ e: AXUIElement, _ depth: Int) {
+            count += 1
+            guard count < 40000, depth < 80 else { return }
+            let role = attr(e, kAXRoleAttribute) as? String ?? "?"
+            var bits: [String] = []
+            for n in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXHelpAttribute, "AXDOMIdentifier", "AXDOMClassList"] {
+                if let v = attr(e, n) {
+                    let str = (v as? String) ?? (v as? [String])?.joined(separator: ".") ?? ""
+                    if !str.isEmpty { bits.append("\(n.replacingOccurrences(of: "AX", with: ""))=\(str.prefix(90))") }
+                }
+            }
+            if let url = attr(e, "AXURL") { bits.append("URL=\(url)") }
+            let interesting = role == "AXButton" || role == "AXWebArea" || role == "AXWindow" || role == "AXProgressIndicator"
+                || bits.contains { $0.contains("%") || $0.lowercased().contains("stop") || $0.lowercased().contains("detener") }
+            if interesting || CommandLine.arguments.contains("all") { out += String(repeating: " ", count: min(depth, 40)) + role + " " + bits.joined(separator: " | ") + "\n" }
+            if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" {
+                var names: CFArray?
+                AXUIElementCopyAttributeNames(e, &names)
+                out += "  attrs: \((names as? [String])?.joined(separator: ",") ?? "-")\n"
+                for n in ["AXContents", "AXVisibleChildren", "AXChildrenInNavigationOrder"] {
+                    let kids = (attr(e, n) as? [AXUIElement]) ?? []
+                    out += "  \(n): \(kids.count)\n"
+                    for c in kids { walk(c, depth + 1) }
+                }
+            }
+            for c in (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
+        }
+        for w in (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? [] { walk(w, 0) }
+        out += "nodes: \(count)\n"
+    } else {
+        out += "Claude no está abierto\n"
+    }
+    try? out.write(to: Paths.root.appendingPathComponent("debug-ax.txt"), atomically: true, encoding: .utf8)
+    exit(0)
+}
+
+/// Dibuja la mascota en sus cuatro estados (varios fotogramas) en un PNG.
+@MainActor func renderMascot() -> Never {
+    let states: [MascotState] = [.done, .asking, .error]
+    let frames = [0, 3, 6, 9, 12, 15]
+    let view = VStack(spacing: 6) {
+        ForEach(0..<states.count, id: \.self) { i in
+            HStack(spacing: 6) {
+                ForEach(frames, id: \.self) { f in
+                    Canvas { gc, _ in
+                        for (r, row) in Mascot.sprite(states[i], frame: f).enumerated() {
+                            for (c, ch) in row.enumerated() where ch != "." {
+                                let color: Color = ["E", "K", "e"].contains(ch) ? .black : ch == "W" || ch == "T" || ch == "z" ? .white : ch == "Y" ? .yellow : ch == "G" ? .gray : ch == "R" ? .red : ch == "V" ? .green : ch == "O" ? .orange : Color(red: 0.851, green: 0.467, blue: 0.341)
+                                gc.fill(Path(CGRect(x: c * 6, y: r * 6, width: 6, height: 6)), with: .color(color))
+                            }
+                        }
+                    }
+                    .frame(width: 72, height: 60)
+                    .background(Color(white: 0.12))
+                }
+            }
+        }
+    }.padding(6).background(.black)
+    let r = ImageRenderer(content: view)
+    r.scale = 2
+    if let img = r.nsImage, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+       let png = rep.representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    }
+    exit(0)
+}
+
+/// Un GIF animado con todas las animaciones de la mascota, con su nombre.
+@MainActor func renderGIF() -> Never {
+    let states: [(MascotState, String)] = [
+        (.idle, "Reposo"), (.thinking, "Pensando"), (.reading, "Leyendo"), (.writing, "Escribiendo"),
+        (.commanding, "Comandos"), (.waving, "Saludando"), (.sleeping, "Dormida"), (.done, "Terminada"),
+        (.asking, "Pide permiso"), (.error, "Error"), (.tired, "Agotada"),
+    ]
+    let px: CGFloat = 7
+    func cell(_ state: MascotState, _ name: String, _ f: Int) -> some View {
+        VStack(spacing: 10) {
+            Canvas { gc, _ in
+                for (r, row) in Mascot.sprite(state, frame: f).enumerated() {
+                    for (c, ch) in row.enumerated() {
+                        guard let color = Mascot.color(ch) else { continue }
+                        var rect = CGRect(x: CGFloat(c) * px, y: CGFloat(r) * px, width: px, height: px)
+                        if ch == "d" || ch == "z" { rect = rect.insetBy(dx: px * 0.2, dy: px * 0.2).offsetBy(dx: 0, dy: px * 0.2) }
+                        if ch == "e" { rect = CGRect(x: rect.minX, y: rect.minY + px * 0.5, width: px, height: px * 0.4) }
+                        gc.fill(Path(rect), with: .color(color))
+                    }
+                }
+            }
+            .frame(width: 12 * px, height: 10 * px)
+            Text(name).font(.system(size: 13, weight: .semibold)).foregroundStyle(.white.opacity(0.85))
+        }
+        .frame(width: 130, height: 120)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(white: 0.09)))
+    }
+    let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: CommandLine.arguments[2]) as CFURL, "com.compuserve.gif" as CFString, 48, nil)!
+    CGImageDestinationSetProperties(dest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+    for f in 0..<48 {
+        let view = VStack(spacing: 10) {
+            HStack(spacing: 10) { ForEach(0..<5, id: \.self) { i in cell(states[i].0, states[i].1, f) } }
+            HStack(spacing: 10) { ForEach(5..<10, id: \.self) { i in cell(states[i].0, states[i].1, f) } }
+            HStack(spacing: 10) { ForEach(10..<states.count, id: \.self) { i in cell(states[i].0, states[i].1, f) } }
+        }
+        .padding(14)
+        .background(Color.black)
+        let r = ImageRenderer(content: view)
+        r.scale = 1
+        if let img = r.cgImage {
+            CGImageDestinationAddImage(dest, img, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.18]] as CFDictionary)
+        }
+    }
+    CGImageDestinationFinalize(dest)
+    exit(0)
+}
+
+// MARK: - Entrada
+
+@main
+struct ClaudeIslandMain {
+    static func main() {
+        switch CommandLine.arguments.dropFirst().first {
+        case "hook": runHook()
+        case "statusline": runStatusline()
+        case "debug-ax": runDebugAX()
+        case "render-mascot": renderMascot()
+        case "debug-browsers":
+        let text = ChatWatcher().debugBrowsers()
+        try? text.write(to: Paths.root.appendingPathComponent("debug-browsers.txt"), atomically: true, encoding: .utf8)
+        exit(0)
+    case "render-gif": renderGIF()
+        default: break
+        }
+
+        // Una sola isla a la vez.
+        if let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id)
+               .contains(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }) {
+            exit(0)
+        }
+
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        app.run()
+    }
+}
