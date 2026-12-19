@@ -787,6 +787,11 @@ struct Usage: Equatable {
         var resetsAt: Date?
         /// Cuándo se midió este límite (la semana se mide menos a menudo).
         var measuredAt: Date?
+        /// Si la ventana medida ya se renovó y aún no hay dato de la nueva:
+        /// no se sabe cuánto llevas, así que no se enseña un número.
+        var renewedAt: Date? = nil
+
+        var isKnown: Bool { renewedAt == nil }
     }
     var fiveHour: Window?
     var weekly: Window?
@@ -912,7 +917,7 @@ final class Store: ObservableObject {
     var headerMascot: MascotState {
         if let h = hoverStartedAt, now.timeIntervalSince(h) < 2 { return .waving }
         if let m = compactMascot, m != restingMascot { return m }
-        if (usage?.fiveHour?.used ?? 0) >= 90 { return .tired }
+        if let f = usage?.fiveHour, f.isKnown, f.used >= 90 { return .tired }
         return restingMascot
     }
 
@@ -1072,15 +1077,47 @@ final class Store: ObservableObject {
             else { return nil }
             let reset = (w["resetsAt"] as? Double).map(Date.init(timeIntervalSince1970:))
             let measured = ((w["measuredAt"] ?? obj["updatedAt"]) as? Double).map(Date.init(timeIntervalSince1970:))
-            // Pasada la renovación, la ventana vuelve a empezar.
-            if let reset, reset < now { return Usage.Window(used: 0, resetsAt: nil, measuredAt: now) }
-            return Usage.Window(used: used, resetsAt: reset, measuredAt: measured)
+            var win = Usage.Window(used: used, resetsAt: reset, measuredAt: measured)
+            // Pasada la renovación empieza una ventana nueva de la que aún no
+            // hay dato: mejor «—» que un 0 % que no es verdad.
+            if let reset, reset < now { win.renewedAt = reset }
+            return win
         }
-        return Usage(
-            fiveHour: window("five_hour"),
-            weekly: window("seven_day"),
-            updatedAt: Date(timeIntervalSince1970: obj["updatedAt"] as? Double ?? 0)
-        )
+        var five = window("five_hour")
+        var week = window("seven_day")
+
+        // El historial de uso que guarda la propia app de Claude, si es más reciente.
+        if let sample = Self.latestPlanSample() {
+            if let fh = sample.fiveHour, five.map({ !$0.isKnown || ($0.measuredAt ?? .distantPast) < sample.at }) ?? true {
+                // Sin hora de renovación: solo vale si es de las últimas 5 horas.
+                if now.timeIntervalSince(sample.at) < 5 * 3600 {
+                    five = Usage.Window(used: fh, resetsAt: five?.isKnown == true ? five?.resetsAt : nil, measuredAt: sample.at)
+                }
+            }
+            if let sd = sample.weekly, let w = week, (w.measuredAt ?? .distantPast) < sample.at, w.isKnown {
+                week = Usage.Window(used: sd, resetsAt: w.resetsAt, measuredAt: sample.at)
+            }
+        }
+        // Un dato de 5 horas medido hace más de 5 horas ya no es de esta ventana.
+        if var f = five, f.isKnown, f.resetsAt == nil, let m = f.measuredAt, now.timeIntervalSince(m) > 5 * 3600 {
+            f.renewedAt = m.addingTimeInterval(5 * 3600)
+            five = f
+        }
+        return Usage(fiveHour: five, weekly: week, updatedAt: Date(timeIntervalSince1970: obj["updatedAt"] as? Double ?? 0))
+    }
+
+    /// La última muestra de `plan-usage-history.json` de Claude Desktop
+    /// (porcentajes de 5 horas y semana). Solo se lee, nunca se escribe.
+    static func latestPlanSample() -> (at: Date, fiveHour: Double?, weekly: Double?)? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let samples = obj["samples"] as? [[String: Any]]
+        else { return nil }
+        let last = samples.max { (($0["t"] as? Double) ?? 0) < (($1["t"] as? Double) ?? 0) }
+        guard let last, let t = last["t"] as? Double, let u = last["u"] as? [String: Any] else { return nil }
+        return (Date(timeIntervalSince1970: t / 1000), (u["fh"] as? NSNumber)?.doubleValue, (u["sd"] as? NSNumber)?.doubleValue)
     }
 
     private func refresh() {
@@ -1089,7 +1126,7 @@ final class Store: ObservableObject {
         let freshUsage = readUsage()
         if freshUsage != usage { usage = freshUsage }
         // Al pasar del 90 % de las 5 horas, la mascota se cansa un momento.
-        let near = (usage?.fiveHour?.used ?? 0) >= 90
+        let near = usage?.fiveHour.map { $0.isKnown && $0.used >= 90 } ?? false
         if near && !wasNearLimit { tiredUntil = now.addingTimeInterval(6) }
         wasNearLimit = near
         let fm = FileManager.default
@@ -1780,7 +1817,8 @@ struct UsageView: View {
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.06)))
     }
 
-    private func meter(title: String, window: Usage.Window?) -> some View {
+    private func meter(title: String, window raw: Usage.Window?) -> some View {
+        let window = raw?.isKnown == true ? raw : nil
         let used = min(max(window?.used ?? 0, 0), 100)
         let tint: Color = used >= 90 ? .red : used >= 70 ? .orange : .green
         return VStack(alignment: .leading, spacing: 5) {
@@ -1802,7 +1840,7 @@ struct UsageView: View {
                 }
             }
             .frame(height: 5)
-            Text(caption(window))
+            Text(caption(raw))
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
@@ -1812,6 +1850,9 @@ struct UsageView: View {
 
     private func caption(_ window: Usage.Window?) -> String {
         guard let window else { return "Sin datos todavía" }
+        if let r = window.renewedAt {
+            return "Renovado a las \(timeString(r)) · sin dato nuevo"
+        }
         if let m = window.measuredAt, now.timeIntervalSince(m) > 10 * 60 {
             return "Medido hace \(formatAge(now.timeIntervalSince(m)))"
         }
@@ -1919,7 +1960,7 @@ struct IslandView: View {
 
             UsageView(usage: store.usage, now: store.now)
 
-            if let five = store.usage?.fiveHour, five.used >= 90 {
+            if let five = store.usage?.fiveHour, five.isKnown, five.used >= 90 {
                 Label {
                     Text(five.resetsAt.map { "Queda poco del límite de 5 horas · se renueva a las \(timeString($0))" } ?? "Queda poco del límite de 5 horas")
                 } icon: {
