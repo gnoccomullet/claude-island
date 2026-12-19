@@ -2,3 +2,6 @@ build/
 .DS_Store
 # Logo de Anthropic: marca registrada, no se publica.
 Resources/claude-logo.png
+
+# Music Island: proyecto aparte, no se publica aquí.
+MusicIsland/
