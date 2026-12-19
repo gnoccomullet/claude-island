@@ -506,17 +506,26 @@ final class ChatWatcher {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
 
-        queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.loop() }
+        // Un hilo propio con pila grande: las ventanas web son árboles muy hondos.
+        let thread = Thread { [weak self] in
+            Thread.sleep(forTimeInterval: 1)
+            while let self {
+                self.scan()
+                let busy = DispatchQueue.main.sync { self.isBusy() }
+                Thread.sleep(forTimeInterval: busy ? 1.5 : 5)
+            }
+        }
+        thread.stackSize = 64 << 20
+        thread.qualityOfService = .utility
+        thread.name = "chat-watcher"
+        thread.start()
     }
+
+    /// Hasta dónde se baja en el árbol de una ventana (evita bucles y cierres).
+    static let maxDepth = 150
 
     /// Cada 1,5 s si hay algo en marcha; cada 5 s si no, para gastar menos.
     var isBusy: () -> Bool = { true }
-
-    private func loop() {
-        scan()
-        let busy = DispatchQueue.main.sync { isBusy() }
-        queue.asyncAfter(deadline: .now() + (busy ? 1.5 : 5)) { [weak self] in self?.loop() }
-    }
 
     /// Navegadores donde también se miran los chats de claude.ai.
     static let browsers = [
@@ -639,9 +648,9 @@ final class ChatWatcher {
         return out
     }
 
-    private func webAreas(in e: AXUIElement, budget: inout Int, nested: Bool = true) -> [AXUIElement] {
+    private func webAreas(in e: AXUIElement, budget: inout Int, nested: Bool = true, depth: Int = 0) -> [AXUIElement] {
         budget -= 1
-        guard budget > 0 else { return [] }
+        guard budget > 0, depth < Self.maxDepth else { return [] }
         var found: [AXUIElement] = []
         let role = attr(e, kAXRoleAttribute) as? String
         if role == "AXWebArea" {
@@ -651,18 +660,18 @@ final class ChatWatcher {
         }
         var kids = children(e)
         // Safari guarda la página en «AXContents» de un grupo opaco, no en sus hijos.
-        if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" || role == "AXGroup" {
+        if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" {
             kids += (attr(e, "AXContents") as? [AXUIElement]) ?? []
         }
-        for c in kids { found += webAreas(in: c, budget: &budget, nested: nested) }
+        for c in kids { found += webAreas(in: c, budget: &budget, nested: nested, depth: depth + 1) }
         return found
     }
 
     private static let stopWords = ["stop", "detener", "parar"]
 
-    private func hasStopButton(_ e: AXUIElement, budget: inout Int) -> Bool {
+    private func hasStopButton(_ e: AXUIElement, budget: inout Int, depth: Int = 0) -> Bool {
         budget -= 1
-        guard budget > 0 else { return false }
+        guard budget > 0, depth < Self.maxDepth else { return false }
         if attr(e, kAXRoleAttribute) as? String == "AXButton" {
             let label = [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute]
                 .compactMap { attr(e, $0) as? String }
@@ -675,13 +684,13 @@ final class ChatWatcher {
         if let role = attr(e, kAXRoleAttribute) as? String,
            role == "AXStaticText" || role == "AXImage" { return false }
         // El cuadro de escribir (donde está el botón) va al final: se mira primero.
-        for c in children(e).reversed() where hasStopButton(c, budget: &budget) { return true }
+        for c in children(e).reversed() where hasStopButton(c, budget: &budget, depth: depth + 1) { return true }
         return false
     }
 
-    private func findLabel(_ e: AXUIElement, budget: inout Int, matching: (String) -> Bool) -> String? {
+    private func findLabel(_ e: AXUIElement, budget: inout Int, depth: Int = 0, matching: (String) -> Bool) -> String? {
         budget -= 1
-        guard budget > 0 else { return nil }
+        guard budget > 0, depth < Self.maxDepth else { return nil }
         let role = attr(e, kAXRoleAttribute) as? String
         if role == "AXPopUpButton" || role == "AXButton" {
             let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
@@ -689,14 +698,14 @@ final class ChatWatcher {
         }
         if role == "AXStaticText" || role == "AXImage" { return nil }
         for c in children(e).reversed() {
-            if let found = findLabel(c, budget: &budget, matching: matching) { return found }
+            if let found = findLabel(c, budget: &budget, depth: depth + 1, matching: matching) { return found }
         }
         return nil
     }
 
-    private func findUsageLabel(_ e: AXUIElement, budget: inout Int) -> String? {
+    private func findUsageLabel(_ e: AXUIElement, budget: inout Int, depth: Int = 0) -> String? {
         budget -= 1
-        guard budget > 0 else { return nil }
+        guard budget > 0, depth < Self.maxDepth else { return nil }
         let role = attr(e, kAXRoleAttribute) as? String
         if role == "AXPopUpButton" || role == "AXButton" {
             let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
@@ -708,7 +717,7 @@ final class ChatWatcher {
         }
         if role == "AXStaticText" || role == "AXImage" { return nil }
         for c in children(e).reversed() {
-            if let found = findUsageLabel(c, budget: &budget) { return found }
+            if let found = findUsageLabel(c, budget: &budget, depth: depth + 1) { return found }
         }
         return nil
     }
@@ -756,13 +765,13 @@ final class ChatWatcher {
             : Usage(fiveHour: window, weekly: nil, updatedAt: Date())
     }
 
-    private func collectTexts(_ e: AXUIElement, into texts: inout [String], budget: inout Int) {
+    private func collectTexts(_ e: AXUIElement, into texts: inout [String], budget: inout Int, depth: Int = 0) {
         budget -= 1
-        guard budget > 0 else { return }
+        guard budget > 0, depth < Self.maxDepth else { return }
         for n in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
             if let t = attr(e, n) as? String, !t.isEmpty { texts.append(t) }
         }
-        for c in children(e) { collectTexts(c, into: &texts, budget: &budget) }
+        for c in children(e) { collectTexts(c, into: &texts, budget: &budget, depth: depth + 1) }
     }
 
     /// En la página de uso, el primer porcentaje es la sesión actual (5 horas)
@@ -855,17 +864,7 @@ final class Store: ObservableObject {
     }
 
     func reportSize(_ size: CGSize) {
-        if size != islandSize { islandSize = size; broadcastSize() }
-    }
-
-    /// Avisa a otras islas (Music Island) de cuánto ocupa esta, para que se
-    /// coloquen a su lado sin taparla. Ancho 0: la isla no está.
-    func broadcastSize(gone: Bool = false) {
-        DistributedNotificationCenter.default().postNotificationName(
-            .init("local.claude-island.geometry"), object: nil,
-            userInfo: ["width": gone ? 0 : Double(islandSize.width), "height": gone ? 0 : Double(islandSize.height)],
-            deliverImmediately: true
-        )
+        if size != islandSize { islandSize = size }
     }
 
     /// Sesiones que la isla muestra: en curso, esperando permiso, o terminadas
@@ -2130,15 +2129,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.panel.setFrame(self.frame(on: screen), display: true)
             self.installContent(on: screen)
         }
-
-        // Music Island pregunta el tamaño al arrancar.
-        DistributedNotificationCenter.default().addObserver(
-            forName: .init("local.claude-island.ping"), object: nil, queue: .main
-        ) { [weak self] _ in self?.store.broadcastSize() }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        store.broadcastSize(gone: true)
     }
 
     private func installContent(on screen: NSScreen) {
