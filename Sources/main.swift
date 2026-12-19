@@ -1998,6 +1998,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let panelSize = CGSize(width: 640, height: 520)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // La primera vez, se apunta para abrirse al iniciar sesión (se puede
+        // quitar con clic derecho → «Abrir al iniciar sesión»).
+        if !UserDefaults.standard.bool(forKey: "loginItemOffered") {
+            try? SMAppService.mainApp.register()
+            UserDefaults.standard.set(true, forKey: "loginItemOffered")
+        }
         let screen = targetScreen()
         panel = IslandPanel(
             contentRect: frame(on: screen),
@@ -2256,6 +2262,10 @@ struct ClaudeIslandMain {
         case "statusline": runStatusline()
         case "debug-ax": runDebugAX()
         case "render-mascot": renderMascot()
+        case "login-status":
+            let st = SMAppService.mainApp.status
+            print(st == .enabled ? "enabled" : st == .requiresApproval ? "requiresApproval" : st == .notRegistered ? "notRegistered" : "notFound")
+            exit(0)
         case "debug-browsers":
         let text = ChatWatcher().debugBrowsers()
         try? text.write(to: Paths.root.appendingPathComponent("debug-browsers.txt"), atomically: true, encoding: .utf8)
