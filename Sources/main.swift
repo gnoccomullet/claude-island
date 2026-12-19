@@ -824,7 +824,7 @@ final class Store: ObservableObject {
     // Ajustes (clic derecho en la isla).
     @Published var approveFromIsland = Store.pref("approveFromIsland", true) { didSet { Store.save("approveFromIsland", approveFromIsland) } }
     @Published var alwaysShowMascot = Store.pref("alwaysShowMascot", false) { didSet { Store.save("alwaysShowMascot", alwaysShowMascot) } }
-    @Published var hideInFullscreen = Store.pref("hideInFullscreen", true) { didSet { Store.save("hideInFullscreen", hideInFullscreen) } }
+    @Published var hideInFullscreen = Store.pref("hideInFullscreen2", false) { didSet { Store.save("hideInFullscreen2", hideInFullscreen) } }
     @Published var notifyDone = Store.pref("notifyDone", true) { didSet { Store.save("notifyDone", notifyDone) } }
     @Published var notifyErrors = Store.pref("notifyErrors", true) { didSet { Store.save("notifyErrors", notifyErrors) } }
 
@@ -2056,7 +2056,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 3)
+        // Fija en todos los escritorios: al cambiar con tres dedos no se mueve.
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.isMovable = false
         installContent(on: screen)

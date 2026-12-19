@@ -13,7 +13,7 @@ Una «Dynamic Island» para el notch del Mac que enseña qué está haciendo Cla
 - **Permisos pendientes**: ves el comando entero y puedes pulsar Permitir o Denegar. La isla nunca decide sola.
 - **Uso del plan**: límite de 5 horas y semanal, con aviso al pasar del 90 %.
 - **Contexto por sesión**, tokens y un resumen del día.
-- Sin sonidos. Se oculta en pantalla completa. Ajustes con clic derecho.
+- Sin sonidos. Fija en todos los escritorios y en pantalla completa. Ajustes con clic derecho.
 
 ## Requisitos
 
