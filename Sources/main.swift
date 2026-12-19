@@ -855,7 +855,17 @@ final class Store: ObservableObject {
     }
 
     func reportSize(_ size: CGSize) {
-        if size != islandSize { islandSize = size }
+        if size != islandSize { islandSize = size; broadcastSize() }
+    }
+
+    /// Avisa a otras islas (Music Island) de cuánto ocupa esta, para que se
+    /// coloquen a su lado sin taparla. Ancho 0: la isla no está.
+    func broadcastSize(gone: Bool = false) {
+        DistributedNotificationCenter.default().postNotificationName(
+            .init("local.claude-island.geometry"), object: nil,
+            userInfo: ["width": gone ? 0 : Double(islandSize.width), "height": gone ? 0 : Double(islandSize.height)],
+            deliverImmediately: true
+        )
     }
 
     /// Sesiones que la isla muestra: en curso, esperando permiso, o terminadas
@@ -2031,6 +2041,48 @@ final class IslandPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Un «espacio» propio del sistema por encima de todos los escritorios: lo que
+/// hay en él no se desliza al cambiar de escritorio con tres dedos (lo mismo
+/// que hacen las apps de notch). Usa funciones privadas de macOS, cargadas
+/// con cuidado: si no existen, la isla sigue funcionando como antes.
+final class FixedSpace {
+    static let shared = FixedSpace()
+
+    private typealias MainConnection = @convention(c) () -> Int32
+    private typealias SpaceCreate = @convention(c) (Int32, Int, CFDictionary?) -> UInt64
+    private typealias SetLevel = @convention(c) (Int32, UInt64, Int) -> Void
+    private typealias Spaces = @convention(c) (Int32, CFArray) -> Void
+    private typealias AddWindows = @convention(c) (Int32, CFArray, CFArray) -> Void
+
+    private let cid: Int32
+    private let space: UInt64
+    private let addWindows: AddWindows?
+
+    private init() {
+        let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY)
+        func fn<T>(_ name: String, _: T.Type) -> T? {
+            guard let handle, let sym = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(sym, to: T.self)
+        }
+        guard let main = fn("SLSMainConnectionID", MainConnection.self),
+              let create = fn("SLSSpaceCreate", SpaceCreate.self),
+              let level = fn("SLSSpaceSetAbsoluteLevel", SetLevel.self),
+              let show = fn("SLSShowSpaces", Spaces.self),
+              let add = fn("SLSAddWindowsToSpaces", AddWindows.self)
+        else { cid = 0; space = 0; addWindows = nil; return }
+        cid = main()
+        space = create(cid, 1, nil)
+        level(cid, space, Int(Int32.max))
+        show(cid, [NSNumber(value: space)] as CFArray)
+        addWindows = add
+    }
+
+    func add(_ window: NSWindow) {
+        guard let addWindows, space != 0 else { return }
+        addWindows(cid, [NSNumber(value: window.windowNumber)] as CFArray, [NSNumber(value: space)] as CFArray)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = Store()
     private var panel: IslandPanel!
@@ -2059,6 +2111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Fija en todos los escritorios: al cambiar con tres dedos no se mueve.
         panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
+        FixedSpace.shared.add(panel)
         panel.ignoresMouseEvents = true
         panel.isMovable = false
         installContent(on: screen)
@@ -2077,6 +2130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.panel.setFrame(self.frame(on: screen), display: true)
             self.installContent(on: screen)
         }
+
+        // Music Island pregunta el tamaño al arrancar.
+        DistributedNotificationCenter.default().addObserver(
+            forName: .init("local.claude-island.ping"), object: nil, queue: .main
+        ) { [weak self] _ in self?.store.broadcastSize() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.broadcastSize(gone: true)
     }
 
     private func installContent(on screen: NSScreen) {
