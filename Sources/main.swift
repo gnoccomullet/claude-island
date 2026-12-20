@@ -812,6 +812,8 @@ struct Usage: Equatable {
         /// Si la ventana medida ya se renovó y aún no hay dato de la nueva:
         /// no se sabe cuánto llevas, así que no se enseña un número.
         var renewedAt: Date? = nil
+        /// La hora de renovación se dedujo del historial de uso, no la dio Claude.
+        var resetIsEstimate = false
 
         var isKnown: Bool { renewedAt == nil }
     }
@@ -1120,6 +1122,16 @@ final class Store: ObservableObject {
                 week = Usage.Window(used: sd, resetsAt: w.resetsAt, measuredAt: sample.at)
             }
         }
+        // Sin hora de renovación de las 5 horas: se deduce de cuándo empezó la ventana.
+        if var f = five, f.isKnown, f.resetsAt == nil, let reset = Self.estimatedFiveHourReset() {
+            if reset > now {
+                f.resetsAt = reset
+                f.resetIsEstimate = true
+            } else if (f.measuredAt ?? .distantPast) < reset {
+                f.renewedAt = reset
+            }
+            five = f
+        }
         // Un dato de 5 horas medido hace más de 5 horas ya no es de esta ventana.
         if var f = five, f.isKnown, f.resetsAt == nil, let m = f.measuredAt, now.timeIntervalSince(m) > 5 * 3600 {
             f.renewedAt = m.addingTimeInterval(5 * 3600)
@@ -1131,15 +1143,40 @@ final class Store: ObservableObject {
     /// La última muestra de `plan-usage-history.json` de Claude Desktop
     /// (porcentajes de 5 horas y semana). Solo se lee, nunca se escribe.
     static func latestPlanSample() -> (at: Date, fiveHour: Double?, weekly: Double?)? {
+        planSamples().last
+    }
+
+    /// Todas las muestras de `plan-usage-history.json`, de la más vieja a la más nueva.
+    static func planSamples() -> [(at: Date, fiveHour: Double?, weekly: Double?)] {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
         guard let data = try? Data(contentsOf: url),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let samples = obj["samples"] as? [[String: Any]]
-        else { return nil }
-        let last = samples.max { (($0["t"] as? Double) ?? 0) < (($1["t"] as? Double) ?? 0) }
-        guard let last, let t = last["t"] as? Double, let u = last["u"] as? [String: Any] else { return nil }
-        return (Date(timeIntervalSince1970: t / 1000), (u["fh"] as? NSNumber)?.doubleValue, (u["sd"] as? NSNumber)?.doubleValue)
+        else { return [] }
+        return samples.compactMap { s -> (at: Date, fiveHour: Double?, weekly: Double?)? in
+            guard let t = s["t"] as? Double, let u = s["u"] as? [String: Any] else { return nil }
+            return (Date(timeIntervalSince1970: t / 1000), (u["fh"] as? NSNumber)?.doubleValue, (u["sd"] as? NSNumber)?.doubleValue)
+        }.sorted { $0.at < $1.at }
+    }
+
+    /// Cuándo se renueva la ventana de 5 horas, deducido del historial: la
+    /// ventana empieza donde el porcentaje baja (o tras un hueco de más de
+    /// 5 horas), en punto, y dura 5 horas. Es una estimación.
+    static func estimatedFiveHourReset() -> Date? {
+        let samples = planSamples().filter { $0.fiveHour != nil }
+        guard let lastSample = samples.last else { return nil }
+        var start = samples.first!.at
+        for i in samples.indices.dropFirst() {
+            let prev = samples[i - 1], cur = samples[i]
+            if cur.fiveHour! < prev.fiveHour! || cur.at.timeIntervalSince(prev.at) > 5 * 3600 { start = cur.at }
+        }
+        // Las muestras anteriores a la primera bajada no dicen cuándo empezó.
+        guard start > samples.first!.at || samples.count == 1 else { return nil }
+        let hour = Calendar.current.dateInterval(of: .hour, for: start)?.start ?? start
+        let reset = hour.addingTimeInterval(5 * 3600)
+        // Si la última muestra ya es de después, esa no era la ventana.
+        return lastSample.at < reset ? reset : nil
     }
 
     private func refresh() {
@@ -1866,6 +1903,7 @@ struct UsageView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
     }
@@ -1875,16 +1913,20 @@ struct UsageView: View {
         if let r = window.renewedAt {
             return "Renovado a las \(timeString(r)) · sin dato nuevo"
         }
-        if let m = window.measuredAt, now.timeIntervalSince(m) > 10 * 60 {
-            return "Medido hace \(formatAge(now.timeIntervalSince(m)))"
+        guard let reset = window.resetsAt, reset > now else {
+            guard let m = window.measuredAt else { return "Sin hora de renovación" }
+            return now.timeIntervalSince(m) > 10 * 60 ? "Medido hace \(formatAge(now.timeIntervalSince(m)))" : "Medido a las \(timeString(m))"
         }
-        guard let reset = window.resetsAt else {
-            return window.measuredAt.map { "Medido a las \(timeString($0))" } ?? "Sin hora de renovación"
+        let cal = Calendar.current
+        let at = window.resetIsEstimate ? "hacia las" : "a las"
+        if cal.isDate(reset, inSameDayAs: now) { return "Se renueva \(at) \(timeString(reset))" }
+        if let tomorrow = cal.date(byAdding: .day, value: 1, to: now), cal.isDate(reset, inSameDayAs: tomorrow) {
+            return "Se renueva mañana \(at) \(timeString(reset))"
         }
         let f = DateFormatter()
         f.locale = Locale(identifier: "es_ES")
-        f.dateFormat = Calendar.current.isDate(reset, inSameDayAs: now) ? "'Se renueva a las' HH:mm" : "'Se renueva el' EEEE HH:mm"
-        return f.string(from: reset)
+        f.dateFormat = "EEEE"
+        return "Se renueva el \(f.string(from: reset)) \(at) \(timeString(reset))"
     }
 }
 
@@ -2099,21 +2141,78 @@ final class FixedSpace {
 
 /// El arranque automático: un agente del sistema (launchd) que abre la isla al
 /// iniciar sesión y la reabre si se cierra por un fallo.
+/// Abre la isla al iniciar sesión y la vuelve a abrir si se cierra por un
+/// fallo. Es un LaunchAgent clásico en ~/Library/LaunchAgents que apunta a la
+/// app instalada: a diferencia de SMAppService, sigue valiendo después de
+/// recompilar la app.
 enum LoginAgent {
-    static let service = SMAppService.agent(plistName: "local.claude-island.agent.plist")
+    static let label = "local.claude-island"
+    static var plist: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+    static var job: String { "gui/\(getuid())/\(label)" }
+    static var isOn: Bool { FileManager.default.fileExists(atPath: plist.path) }
+    static var isLoaded: Bool { launchctl(["print", job]).status == 0 }
 
-    static var isOn: Bool { service.status == .enabled }
+    @discardableResult
+    static func launchctl(_ args: [String]) -> (status: Int32, output: String) {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = out
+        p.standardError = out
+        guard (try? p.run()) != nil else { return (-1, "") }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
 
     static func set(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: "autoStart")
-        try? on ? service.register() : service.unregister()
+        // Al apagarlo solo se borra el archivo: sacar el trabajo de launchd
+        // cerraría esta misma isla si la abrió launchd.
+        if on { writePlist(); if !isLoaded { launchctl(["bootstrap", "gui/\(getuid())", plist.path]) } }
+        else { try? FileManager.default.removeItem(at: plist) }
     }
 
-    /// Activado por defecto; sustituye al ítem de inicio anterior.
+    /// Escribe el archivo; dice si ha cambiado.
+    @discardableResult
+    static func writePlist() -> Bool {
+        let exe = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath().path
+        let dict: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [exe],
+            "RunAtLoad": true,
+            "KeepAlive": ["SuccessfulExit": false],
+            "ThrottleInterval": 10,
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua",
+        ]
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else { return false }
+        if (try? Data(contentsOf: plist)) == data { return false }
+        try? FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: plist, options: .atomic)
+        return true
+    }
+
+    /// Al abrir la app: activado por defecto.
     static func migrate() {
         if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
         let want = UserDefaults.standard.object(forKey: "autoStart") as? Bool ?? true
-        if want && service.status != .enabled { try? service.register() }
+        if want && !isOn { set(true) }
+    }
+
+    /// Tras instalar (build.sh, con la isla cerrada): quita el agente de
+    /// SMAppService de versiones anteriores y carga el nuevo, que abre la isla.
+    static func reinstall() {
+        launchctl(["bootout", "gui/\(getuid())/local.claude-island.agent"])
+        try? SMAppService.agent(plistName: "local.claude-island.agent.plist").unregister()
+        if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
+        guard UserDefaults.standard.object(forKey: "autoStart") as? Bool ?? true else { return }
+        writePlist()
+        if isLoaded { launchctl(["bootout", job]); Thread.sleep(forTimeInterval: 1) }
+        let r = launchctl(["bootstrap", "gui/\(getuid())", plist.path])
+        print(r.status == 0 ? "agente cargado" : "error al cargar el agente: \(r.output)")
     }
 }
 
@@ -2412,9 +2511,11 @@ struct ClaudeIslandMain {
         case "statusline": runStatusline()
         case "debug-ax": runDebugAX()
         case "render-mascot": renderMascot()
+        case "login-refresh":
+            LoginAgent.reinstall()
+            exit(0)
         case "login-status":
-            let st = LoginAgent.service.status
-            print(st == .enabled ? "enabled" : st == .requiresApproval ? "requiresApproval" : st == .notRegistered ? "notRegistered" : "notFound")
+            print(LoginAgent.isOn ? (LoginAgent.isLoaded ? "enabled" : "file only") : "off")
             exit(0)
         case "debug-browsers":
         let text = ChatWatcher().debugBrowsers()
