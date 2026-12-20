@@ -559,7 +559,7 @@ final class ChatWatcher {
             enabledPIDs.insert(app.processIdentifier)
         }
 
-        for window in children(root, attribute: kAXWindowsAttribute) {
+        for window in windows(of: root) {
             var budget = isClaude ? 20000 : 4000
             for area in webAreas(in: window, budget: &budget, nested: isClaude) {
                 guard let url = attr(area, "AXURL") as? URL ?? (attr(area, "AXURL") as? String).flatMap(URL.init(string:))
@@ -618,6 +618,19 @@ final class ChatWatcher {
         return AXUIElementCopyAttributeValue(e, name as CFString, &value) == .success ? value : nil
     }
 
+    /// Las ventanas de una app. «AXWindows» a veces llega vacía (ventana en otro
+    /// escritorio o en pantalla completa), así que se juntan tres vías.
+    private func windows(of root: AXUIElement) -> [AXUIElement] {
+        var all = children(root, attribute: kAXWindowsAttribute)
+        all += children(root).filter { attr($0, kAXRoleAttribute) as? String == "AXWindow" }
+        for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let w = attr(root, key), CFGetTypeID(w) == AXUIElementGetTypeID() { all.append(w as! AXUIElement) }
+        }
+        var unique: [AXUIElement] = []
+        for w in all where !unique.contains(where: { CFEqual($0, w) }) { unique.append(w) }
+        return unique
+    }
+
     private func children(_ e: AXUIElement, attribute: String = kAXChildrenAttribute) -> [AXUIElement] {
         (attr(e, attribute) as? [AXUIElement]) ?? []
     }
@@ -636,8 +649,8 @@ final class ChatWatcher {
                     out += String(repeating: " ", count: d) + r + " kids=\(children(e).count) contents=\(c?.count ?? -1)\n"
                     for k in children(e) + (c ?? []) { trace(k, d + 1) }
                 }
-                if let w = children(root, attribute: kAXWindowsAttribute).first { trace(w, 0) }
-                for w in children(root, attribute: kAXWindowsAttribute) {
+                if let w = windows(of: root).first { trace(w, 0) }
+                for w in windows(of: root) {
                     var budget = 4000
                     for a in webAreas(in: w, budget: &budget, nested: false) {
                         out += "\(id) \(String(describing: attr(a, "AXURL"))) gastado=\(4000 - budget)\n"
@@ -1865,7 +1878,9 @@ struct UsageView: View {
         if let m = window.measuredAt, now.timeIntervalSince(m) > 10 * 60 {
             return "Medido hace \(formatAge(now.timeIntervalSince(m)))"
         }
-        guard let reset = window.resetsAt else { return "Renovado" }
+        guard let reset = window.resetsAt else {
+            return window.measuredAt.map { "Medido a las \(timeString($0))" } ?? "Sin hora de renovación"
+        }
         let f = DateFormatter()
         f.locale = Locale(identifier: "es_ES")
         f.dateFormat = Calendar.current.isDate(reset, inSameDayAs: now) ? "'Se renueva a las' HH:mm" : "'Se renueva el' EEEE HH:mm"
@@ -1920,8 +1935,8 @@ struct IslandView: View {
                 Toggle("Ocultar en pantalla completa", isOn: $store.hideInFullscreen)
                 Divider()
                 Toggle("Abrir al iniciar sesión", isOn: Binding(
-                    get: { SMAppService.mainApp.status == .enabled },
-                    set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+                    get: { LoginAgent.isOn },
+                    set: { LoginAgent.set($0) }
                 ))
                 Divider()
                 Button("Salir de Claude Island") { NSApp.terminate(nil) }
@@ -2082,6 +2097,26 @@ final class FixedSpace {
     }
 }
 
+/// El arranque automático: un agente del sistema (launchd) que abre la isla al
+/// iniciar sesión y la reabre si se cierra por un fallo.
+enum LoginAgent {
+    static let service = SMAppService.agent(plistName: "local.claude-island.agent.plist")
+
+    static var isOn: Bool { service.status == .enabled }
+
+    static func set(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: "autoStart")
+        try? on ? service.register() : service.unregister()
+    }
+
+    /// Activado por defecto; sustituye al ítem de inicio anterior.
+    static func migrate() {
+        if SMAppService.mainApp.status == .enabled { try? SMAppService.mainApp.unregister() }
+        let want = UserDefaults.standard.object(forKey: "autoStart") as? Bool ?? true
+        if want && service.status != .enabled { try? service.register() }
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = Store()
     private var panel: IslandPanel!
@@ -2092,10 +2127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // La primera vez, se apunta para abrirse al iniciar sesión (se puede
         // quitar con clic derecho → «Abrir al iniciar sesión»).
-        if !UserDefaults.standard.bool(forKey: "loginItemOffered") {
-            try? SMAppService.mainApp.register()
-            UserDefaults.standard.set(true, forKey: "loginItemOffered")
-        }
+        LoginAgent.migrate()
         let screen = targetScreen()
         panel = IslandPanel(
             contentRect: frame(on: screen),
@@ -2125,10 +2157,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            let screen = self.targetScreen()
-            self.panel.setFrame(self.frame(on: screen), display: true)
-            self.installContent(on: screen)
+            self.reposition()
         }
+        // Al salir del reposo o encender la pantalla, la isla vuelve a su sitio.
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self?.reposition() }
+            }
+        }
+    }
+
+    private func reposition() {
+        let screen = targetScreen()
+        panel.setFrame(frame(on: screen), display: true)
+        installContent(on: screen)
+        FixedSpace.shared.add(panel)
+        panel.orderFrontRegardless()
     }
 
     private func installContent(on screen: NSScreen) {
@@ -2260,7 +2304,18 @@ func runDebugAX() -> Never {
             }
             for c in (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? [] { walk(c, depth + 1) }
         }
-        for w in (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? [] { walk(w, 0) }
+        for n in [kAXWindowsAttribute, kAXChildrenAttribute, kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            var v: AnyObject?
+            let err = AXUIElementCopyAttributeValue(root, n as CFString, &v)
+            out += "\(n): err=\(err.rawValue) count=\((v as? [AXUIElement])?.count ?? (v == nil ? -1 : 1))\n"
+        }
+        var wins = (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        wins += ((attr(root, kAXChildrenAttribute) as? [AXUIElement]) ?? []).filter { attr($0, kAXRoleAttribute) as? String == "AXWindow" }
+        for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let w = attr(root, key), CFGetTypeID(w) == AXUIElementGetTypeID() { wins.append(w as! AXUIElement) }
+        }
+        var seen: [AXUIElement] = []
+        for w in wins where !seen.contains(where: { CFEqual($0, w) }) { seen.append(w); walk(w, 0) }
         out += "nodes: \(count)\n"
     } else {
         out += "Claude no está abierto\n"
@@ -2358,7 +2413,7 @@ struct ClaudeIslandMain {
         case "debug-ax": runDebugAX()
         case "render-mascot": renderMascot()
         case "login-status":
-            let st = SMAppService.mainApp.status
+            let st = LoginAgent.service.status
             print(st == .enabled ? "enabled" : st == .requiresApproval ? "requiresApproval" : st == .notRegistered ? "notRegistered" : "notFound")
             exit(0)
         case "debug-browsers":
