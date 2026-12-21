@@ -22,7 +22,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14 \
-  Sources/main.swift -o "$APP/Contents/MacOS/ClaudeIsland"
+  Sources/*.swift -o "$APP/Contents/MacOS/ClaudeIsland"
 mkdir -p "$APP/Contents/Resources"
 cp Resources/*.png "$APP/Contents/Resources/"
 # Firma con un certificado propio y fijo, para que macOS reconozca siempre la

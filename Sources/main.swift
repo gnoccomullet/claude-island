@@ -7,6 +7,8 @@
 //   ClaudeIsland        la app: lee esos estados y dibuja la isla.
 
 import AppKit
+import Compression
+import CryptoKit
 import ImageIO
 import ServiceManagement
 import SwiftUI
@@ -1122,6 +1124,18 @@ final class Store: ObservableObject {
                 week = Usage.Window(used: sd, resetsAt: w.resetsAt, measuredAt: sample.at)
             }
         }
+        // La respuesta de uso que Claude guarda en su caché: trae los dos
+        // límites con su hora de renovación y se refresca cada minuto o dos.
+        if let cached = PlanUsageCache.shared.latest() {
+            func pick(_ mine: Usage.Window?, _ theirs: Usage.Window?) -> Usage.Window? {
+                guard var t = theirs else { return mine }
+                if let m = mine, m.isKnown, (m.measuredAt ?? .distantPast) > cached.at { return m }
+                if let r = t.resetsAt, r < now { t.renewedAt = r }
+                return t
+            }
+            five = pick(five, cached.five)
+            week = pick(week, cached.week)
+        }
         // Sin hora de renovación de las 5 horas: se deduce de cuándo empezó la ventana.
         if var f = five, f.isKnown, f.resetsAt == nil, let reset = Self.estimatedFiveHourReset() {
             if reset > now {
@@ -1861,6 +1875,101 @@ struct PermissionPrompt: View {
     }
 }
 
+/// Lee la respuesta de `/api/organizations/<org>/usage` que la app de Claude
+/// guarda en su caché HTTP (formato «simple cache» de Chromium). Solo lee: ni
+/// credenciales ni peticiones propias. Se vuelve a descomprimir solo si cambia.
+final class PlanUsageCache {
+    static let shared = PlanUsageCache()
+    struct Reading { let at: Date; let five: Usage.Window?; let week: Usage.Window? }
+
+    private let lock = NSLock()
+    private var org: String?
+    private var memo: (path: String, modified: Date, reading: Reading?)?
+    private let dir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Claude/Cache.noindex/Cache_Data")
+    private static let queries = ["?via=plan&pace=1", "?via=plan", "", "?skip_spend=1", "?cedar_ember=1&skip_spend=1"]
+
+    func latest() -> Reading? {
+        lock.lock(); defer { lock.unlock() }
+        if org == nil { org = Self.organization() }
+        guard let org else { return nil }
+        // Entre las entradas posibles, la más reciente que se pueda leer.
+        let fm = FileManager.default
+        var candidates: [(String, Date)] = []
+        for q in Self.queries {
+            let path = dir.appendingPathComponent(Self.fileName("1/0/https://claude.ai/api/organizations/\(org)/usage\(q)")).path
+            if let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date { candidates.append((path, m)) }
+        }
+        for (path, modified) in candidates.sorted(by: { $0.1 > $1.1 }) {
+            if let memo, memo.path == path, memo.modified == modified {
+                if let r = memo.reading { return r } else { continue }
+            }
+            let reading = Self.read(path, at: modified)
+            memo = (path, modified, reading)
+            if let reading { return reading }
+        }
+        return nil
+    }
+
+    /// La organización, de las muestras de uso de Claude.
+    private static func organization() -> String? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let samples = obj["samples"] as? [[String: Any]]
+        else { return nil }
+        return samples.reversed().compactMap { $0["org"] as? String }.first
+    }
+
+    /// Nombre del archivo: los 8 primeros bytes del SHA-1 de la clave.
+    private static func fileName(_ key: String) -> String {
+        let digest = Array(Insecure.SHA1.hash(data: Data(key.utf8)))
+        var v: UInt64 = 0
+        for i in 0..<8 { v |= UInt64(digest[i]) << (8 * UInt64(i)) }
+        return String(format: "%016llx_0", v)
+    }
+
+    private static func read(_ path: String, at modified: Date) -> Reading? {
+        guard let d = FileManager.default.contents(atPath: path), d.count > 24 else { return nil }
+        let bytes = [UInt8](d)
+        let keyLength = Int(bytes[12]) | Int(bytes[13]) << 8 | Int(bytes[14]) << 16 | Int(bytes[15]) << 24
+        let start = 24 + keyLength
+        let eof: [UInt8] = [0xd8, 0x41, 0x0d, 0x97, 0x45, 0x6f, 0xfa, 0xf4]
+        guard start < bytes.count,
+              let end = (start...(bytes.count - 8)).first(where: { Array(bytes[$0..<($0 + 8)]) == eof })
+        else { return nil }
+        let body = Data(bytes[start..<end])
+        let headers = String(decoding: bytes[end...], as: UTF8.self).lowercased()
+        let json: Data?
+        if headers.contains("content-encoding:zstd") { json = try? Zstd.decompress(body) }
+        else if headers.contains("content-encoding:br") { json = brotli(body) }
+        else { json = body }
+        guard let json, let obj = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] else { return nil }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let isoPlain = ISO8601DateFormatter()
+        func window(_ key: String) -> Usage.Window? {
+            guard let w = obj[key] as? [String: Any], let used = (w["utilization"] as? NSNumber)?.doubleValue else { return nil }
+            let reset = (w["resets_at"] as? String).flatMap { iso.date(from: $0) ?? isoPlain.date(from: $0) }
+            return Usage.Window(used: used, resetsAt: reset, measuredAt: modified)
+        }
+        let five = window("five_hour"), week = window("seven_day")
+        guard five != nil || week != nil else { return nil }
+        return Reading(at: modified, five: five, week: week)
+    }
+
+    private static func brotli(_ src: Data) -> Data? {
+        let capacity = 4 << 20
+        var dst = [UInt8](repeating: 0, count: capacity)
+        let n = src.withUnsafeBytes { s in
+            compression_decode_buffer(&dst, capacity, s.bindMemory(to: UInt8.self).baseAddress!, src.count, nil, COMPRESSION_BROTLI)
+        }
+        return n > 0 ? Data(dst[0..<n]) : nil
+    }
+}
+
 /// El uso de los límites del plan: la ventana de 5 horas y la semana.
 struct UsageView: View {
     let usage: Usage?
@@ -2513,6 +2622,13 @@ struct ClaudeIslandMain {
         case "render-mascot": renderMascot()
         case "login-refresh":
             LoginAgent.reinstall()
+            exit(0)
+        case "usage-cache":
+            if let r = PlanUsageCache.shared.latest() {
+                let f = DateFormatter(); f.dateFormat = "dd HH:mm:ss"
+                func show(_ w: Usage.Window?) -> String { w.map { "\(Int($0.used)) %, renueva \($0.resetsAt.map(f.string) ?? "?")" } ?? "—" }
+                print("medido \(f.string(from: r.at)) · 5 h: \(show(r.five)) · semana: \(show(r.week))")
+            } else { print("sin dato en la caché") }
             exit(0)
         case "login-status":
             print(LoginAgent.isOn ? (LoginAgent.isLoaded ? "enabled" : "file only") : "off")

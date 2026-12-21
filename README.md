@@ -11,7 +11,7 @@ Una «Dynamic Island» para el notch del Mac que enseña qué está haciendo Cla
 - **Estado de cada sesión** de Claude Code y de los chats de Claude (app o claude.ai en el navegador): pensando, leyendo, escribiendo, ejecutando comandos…
 - **Aviso al terminar** con un tick verde, o una exclamación si hubo un error, que se queda hasta que pasas el ratón.
 - **Permisos pendientes**: ves el comando entero y puedes pulsar Permitir o Denegar. La isla nunca decide sola.
-- **Uso del plan**: límite de 5 horas y semanal, con aviso al pasar del 90 %.
+- **Uso del plan**: límite de 5 horas y semanal con la hora a la que se renueva cada uno, y aviso al pasar del 90 %.
 - **Contexto por sesión**, tokens y un resumen del día.
 - Sin sonidos. Fija en todos los escritorios y en pantalla completa. Ajustes con clic derecho.
 
@@ -42,5 +42,6 @@ Para que ese permiso no se pierda en cada compilación, `build.sh` firma con un 
 ## Cómo funciona
 
 - Los **hooks** de Claude Code escriben el estado de cada sesión en `~/Library/Application Support/ClaudeIsland/`.
-- Los **chats** y el **uso** se leen de la ventana de Claude (y de las pestañas de claude.ai) con la API de Accesibilidad de macOS. Solo se ve lo que está en pantalla: una ventana minimizada o una pestaña de fondo no se detecta.
-- Todo es un único archivo Swift (`Sources/main.swift`) con SwiftUI y AppKit.
+- El **uso** sale de la respuesta que la app de Claude guarda en su caché (solo se lee; la isla no hace peticiones ni toca credenciales), y si no está, de la ventana de Claude.
+- Los **chats** (y el uso, si falta) se leen de la ventana de Claude (y de las pestañas de claude.ai) con la API de Accesibilidad de macOS. Solo se ve lo que está en pantalla: una ventana minimizada o una pestaña de fondo no se detecta.
+- El código está en `Sources/main.swift` (SwiftUI y AppKit) y `Sources/Zstd.swift` (un descompresor zstd pequeño, porque macOS no trae uno).
