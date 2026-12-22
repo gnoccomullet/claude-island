@@ -1014,17 +1014,29 @@ final class Store: ObservableObject {
     private func readLocalIds() {
         guard now.timeIntervalSince(lastLogRead) > 20 else { return }
         lastLogRead = now
+        // Son hasta 3 MB: en el hilo principal daba tirones en las animaciones.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let found = Self.localIdsFromLog()
+            DispatchQueue.main.async { self?.localIds.merge(found) { $1 } }
+        }
+    }
+
+    private static func localIdsFromLog() -> [String: String] {
+        var ids: [String: String] = [:]
         let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Claude/main.log")
-        guard let h = try? FileHandle(forReadingFrom: log) else { return }
+        guard let h = try? FileHandle(forReadingFrom: log) else { return ids }
         defer { try? h.close() }
         let end = (try? h.seekToEnd()) ?? 0
         try? h.seek(toOffset: end > 3_000_000 ? end - 3_000_000 : 0)
-        guard let text = String(data: h.readDataToEndOfFile(), encoding: .utf8) else { return }
+        guard let data = try? h.readToEnd() else { return ids }
+        // El corte puede caer a mitad de una letra: se decodifica sin exigir UTF-8 exacto.
+        let text = String(decoding: data, as: UTF8.self)
         let regex = try? NSRegularExpression(pattern: "Mapping internal session (local_[0-9a-f-]+) to CLI session ([0-9a-f-]+)")
         regex?.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { m, _, _ in
             guard let m, let l = Range(m.range(at: 1), in: text), let c = Range(m.range(at: 2), in: text) else { return }
-            localIds[String(text[c])] = String(text[l])
+            ids[String(text[c])] = String(text[l])
         }
+        return ids
     }
 
     func dismiss(_ s: Session) {
@@ -1454,9 +1466,15 @@ enum MascotState: Equatable {
 
 /// La mascota de Claude en píxeles (12 × 10), con su animación para cada
 /// estado. Colores originales: coral, ojos negros, papel blanco, lápiz amarillo.
-struct Mascot: View {
+struct Mascot: View, Animatable {
     var state: MascotState
     var pixel: CGFloat = 1.75
+
+    /// El tamaño se anima píxel a píxel, sin escalar una imagen.
+    var animatableData: CGFloat {
+        get { pixel }
+        set { pixel = newValue }
+    }
 
     static let cols = 12, rows = 10
     private static let tick = 0.18
@@ -2063,12 +2081,15 @@ struct IslandView: View {
         island
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .environment(\.colorScheme, .dark)
-            .animation(.spring(response: 0.42, dampingFraction: 0.8), value: mode)
-            .animation(.spring(response: 0.42, dampingFraction: 0.8), value: store.visible.map(\.turnKey))
+            .animation(Self.motion, value: mode)
+            .animation(Self.motion, value: store.visible.map(\.turnKey))
     }
 
+    private static let motion = Animation.spring(response: 0.38, dampingFraction: 0.9)
+
     private var island: some View {
-        content
+        ZStack(alignment: .top) { content }
+            .overlay(alignment: .topLeading) { mascot }
             .padding(.horizontal, 6) // las "orejas" de la silueta
             .background(.black)
             .clipShape(IslandShape(bottomRadius: mode == .expanded ? 24 : notch.height / 2.4))
@@ -2094,6 +2115,31 @@ struct IslandView: View {
             }
     }
 
+    /// Una sola mascota para la isla recogida y la desplegada: al abrir y
+    /// cerrar se desliza de un sitio al otro, sin apagarse ni salir dos veces.
+    @ViewBuilder
+    private var mascot: some View {
+        if mode != .hidden {
+            let open = mode == .expanded
+            let pixel: CGFloat = open ? 1.4 : 2
+            let size = CGSize(width: CGFloat(Mascot.cols) * pixel, height: CGFloat(Mascot.rows) * pixel)
+            Mascot(state: open ? store.headerMascot : store.compactMascot ?? .idle, pixel: pixel)
+                .overlay(alignment: .leading) {
+                    // El título va pegado a la mascota: así no se pisan al abrir.
+                    Text("Claude")
+                        .font(.system(size: 13, weight: .semibold, design: .serif))
+                        .foregroundStyle(.white)
+                        .fixedSize()
+                        .offset(x: size.width + 8)
+                        .opacity(open ? 1 : 0)
+                        .accessibilityHidden(!open)
+                }
+                .offset(x: open ? 16 : (side - size.width) / 2, y: (notch.height - size.height) / 2)
+                .allowsHitTesting(false)
+                .transition(.opacity)
+        }
+    }
+
     @ViewBuilder
     private var content: some View {
         switch mode {
@@ -2106,32 +2152,16 @@ struct IslandView: View {
         }
     }
 
-    /// Recogida: el símbolo de Claude a la izquierda del notch y, a la derecha,
-    /// la rosca mientras trabaja o el tick al terminar. Nada de texto.
+    /// Recogida: solo la mascota, a la izquierda del notch (la pone `mascot`).
     private var compact: some View {
-        let s = store.compactSession
-        return HStack(spacing: 0) {
-            Mascot(state: store.compactMascot ?? .idle, pixel: 2)
-                .frame(width: side)
-            Color.clear.frame(width: notch.width)
-            Color.clear.frame(width: side)
-        }
-        .frame(height: notch.height)
-        .transition(.opacity)
+        Color.clear.frame(width: notch.width + 2 * side, height: notch.height)
     }
 
     private var expanded: some View {
         let rows = store.visible
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Mascot(state: store.headerMascot, pixel: 1.4)
-                Text("Claude")
-                    .font(.system(size: 13, weight: .semibold, design: .serif))
-                    .foregroundStyle(.white)
-                Spacer()
-            }
-            .frame(height: notch.height)
-            .padding(.horizontal, 4)
+            // El sitio de la cabecera: la mascota y el título los pone `mascot`.
+            Color.clear.frame(height: notch.height)
 
             UsageView(usage: store.usage, now: store.now)
 
@@ -2409,7 +2439,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    /// La ventana es transparente y deja pasar el ratón salvo sobre la isla.
     /// ¿La app de delante ocupa la pantalla entera (pantalla completa)?
     private func isFullscreenAppInFront() -> Bool {
         guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
@@ -2425,9 +2454,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// ¿Está abierta la vista de todas las ventanas (Mission Control)? Mientras
+    /// dura, WindowManager pone ventanas a todo el ancho por encima de las apps.
+    /// No se mira la ventana del Dock: esa también sale al deslizar entre
+    /// escritorios, y ahí la isla tiene que seguir fija.
+    private func isWindowOverviewOpen() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return false }
+        let width = targetScreen().frame.width
+        return list.contains { w in
+            guard w[kCGWindowOwnerName as String] as? String == "WindowManager",
+                  let layer = w[kCGWindowLayer as String] as? Int, (1...20).contains(layer),
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+            else { return false }
+            return (b["Width"] ?? 0) >= width - 1
+        }
+    }
+
     private var lastFullscreenCheck = Date.distantPast
     private var isHiddenForFullscreen = false
+    private var lastOverviewCheck = Date.distantPast
+    private var isOverviewOpen = false
+    /// Tras cerrar esa vista, la isla no se abre hasta que el cursor salga de
+    /// ella: los escritorios se eligen arriba, justo donde está la isla.
+    private var waitsForPointerToLeave = false
 
+    /// Con esa vista abierta la mascota sigue a la vista, pero la isla no se
+    /// abre ni recibe clics (si estaba abierta, se recoge).
+    private func checkOverview() {
+        lastOverviewCheck = Date()
+        let open = isWindowOverviewOpen()
+        guard open != isOverviewOpen else { return }
+        isOverviewOpen = open
+        if open {
+            leftAt = nil
+            if store.isHovering {
+                store.isHovering = false
+                store.hoverChanged(false)
+            }
+        } else {
+            waitsForPointerToLeave = true
+        }
+    }
+
+    /// La ventana es transparente y deja pasar el ratón salvo sobre la isla.
     private func trackPointer() {
         if Date().timeIntervalSince(lastFullscreenCheck) > 1 {
             lastFullscreenCheck = Date()
@@ -2437,7 +2507,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSAnimationContext.runAnimationGroup { $0.duration = 0.25; panel.animator().alphaValue = hide ? 0 : 1 }
             }
         }
-        if isHiddenForFullscreen {
+        if Date().timeIntervalSince(lastOverviewCheck) > 0.15 { checkOverview() }
+        if isHiddenForFullscreen || isOverviewOpen {
             panel.ignoresMouseEvents = true
             return
         }
@@ -2445,7 +2516,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let f = panel.frame
         let rect = NSRect(x: f.midX - size.width / 2, y: f.maxY - size.height, width: size.width, height: size.height)
             .insetBy(dx: -2, dy: -2)
-        let inside = rect.contains(NSEvent.mouseLocation)
+        var inside = rect.contains(NSEvent.mouseLocation)
+        if waitsForPointerToLeave {
+            if inside { inside = false } else { waitsForPointerToLeave = false }
+        }
+        // Justo antes de abrirse se vuelve a mirar, por si el gesto acaba de empezar.
+        if inside && !store.isHovering && !isOverviewOpen {
+            checkOverview()
+            if isOverviewOpen { inside = false }
+        }
         panel.ignoresMouseEvents = !inside
 
         if inside {
