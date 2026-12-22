@@ -2245,7 +2245,7 @@ final class FixedSpace {
 
     private typealias MainConnection = @convention(c) () -> Int32
     private typealias SpaceCreate = @convention(c) (Int32, Int, CFDictionary?) -> UInt64
-    private typealias SetLevel = @convention(c) (Int32, UInt64, Int) -> Void
+    private typealias SetLevel = @convention(c) (Int32, UInt64, Int32) -> Void
     private typealias Spaces = @convention(c) (Int32, CFArray) -> Void
     private typealias AddWindows = @convention(c) (Int32, CFArray, CFArray) -> Void
 
@@ -2267,7 +2267,10 @@ final class FixedSpace {
         else { cid = 0; space = 0; addWindows = nil; return }
         cid = main()
         space = create(cid, 1, nil)
-        level(cid, space, Int(Int32.max))
+        // Con Int32.max, macOS 27 deja el nivel en 0 sin avisar, y las ventanas
+        // tapan la isla mientras se abre y se cierra Mission Control. 100 está
+        // por encima de los escritorios y por debajo del bloqueo de pantalla.
+        level(cid, space, 100)
         show(cid, [NSNumber(value: space)] as CFArray)
         addWindows = add
     }
