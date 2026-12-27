@@ -169,7 +169,7 @@ func runHook() -> Never {
         state["endedAt"] = now
         state["waitingMessage"] = nil
         if let message = event["last_assistant_message"] as? String, !message.isEmpty {
-            state["summary"] = message
+            state["summary"] = String(message.prefix(2000)) // la isla enseña dos líneas
         }
 
     default:
@@ -409,21 +409,26 @@ final class TranscriptTracker {
     var outputTokens: Int { usage.values.reduce(0) { $0 + $1.output } }
 
     func poll() {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return }
+        guard let info = try? FileManager.default.attributesOfItem(atPath: path) else { return }
+        lastModified = info[.modificationDate] as? Date
+        let end = (info[.size] as? NSNumber)?.int64Value ?? 0
+        if end < offset { offset = 0; pending = Data() }
+        guard end > offset, let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
-        lastModified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
-        guard let end = try? handle.seekToEnd() else { return }
-        if Int64(end) < offset { offset = 0 }
-        guard Int64(end) > offset else { return }
         try? handle.seek(toOffset: UInt64(offset))
-        let chunk = handle.readData(ofLength: min(Int(Int64(end) - offset), 64 << 20))
-        offset += Int64(chunk.count)
-        pending.append(chunk)
-
-        guard let lastNewline = pending.lastIndex(of: 0x0A) else { return }
-        let complete = pending.subdata(in: pending.startIndex..<lastNewline)
-        pending = pending.subdata(in: (lastNewline + 1)..<pending.endIndex)
-        for line in complete.split(separator: 0x0A) { parse(Data(line)) }
+        // A trozos: un transcript puede pesar decenas de MB.
+        var more = true
+        while more, offset < end {
+            autoreleasepool {
+                let chunk = handle.readData(ofLength: min(Int(end - offset), 1 << 20))
+                more = !chunk.isEmpty
+                offset += Int64(chunk.count)
+                pending.append(chunk)
+                guard let lastNewline = pending.lastIndex(of: 0x0A) else { return }
+                for line in pending[pending.startIndex..<lastNewline].split(separator: 0x0A) { parse(Data(line)) }
+                pending = Data(pending[(lastNewline + 1)...])
+            }
+        }
     }
 
     private func parse(_ line: Data) {
@@ -512,7 +517,9 @@ final class ChatWatcher {
         let thread = Thread { [weak self] in
             Thread.sleep(forTimeInterval: 1)
             while let self {
-                self.scan()
+                // Un hilo propio no libera solo los objetos temporales: sin
+                // esto, cada pasada dejaba memoria ocupada para siempre.
+                autoreleasepool { self.scan() }
                 let busy = DispatchQueue.main.sync { self.isBusy() }
                 Thread.sleep(forTimeInterval: busy ? 1.5 : 5)
             }
@@ -841,6 +848,10 @@ final class Store: ObservableObject {
     /// Sesión de Claude Code (CLI) → sesión de la app (`local_…`), del registro de Claude.
     private var localIds: [String: String] = [:]
     private var lastLogRead = Date.distantPast
+    private var lastUsageRead = Date.distantPast
+    private var lastUsageWrite: (at: Date, usage: Usage)?
+    /// Los estados ya leídos: solo se releen los archivos que cambian.
+    private var stateFiles: [String: (modified: Date, state: [String: Any])] = [:]
     private var previousPhases: [String: Phase] = [:]
     @Published private(set) var today = DayStats()
     @Published private(set) var hoverStartedAt: Date?
@@ -876,8 +887,28 @@ final class Store: ObservableObject {
         chatWatcher.start()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            self?.refresh()
+            guard let self else { return }
+            // En reposo basta con mirar una vez por segundo.
+            if !self.isBusy, Date().timeIntervalSince(self.now) < 0.9 { return }
+            self.refresh()
         }
+        cleanUp()
+    }
+
+    /// Al abrir: borra restos que ya no sirven para que nada crezca con el tiempo.
+    private func cleanUp() {
+        let fm = FileManager.default, defaults = UserDefaults.standard
+        // Escrituras a medias de un hook que se cortó, y respuestas sin recoger.
+        for dir in [Paths.sessions, Paths.root.appendingPathComponent("responses")] {
+            for f in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            where dir != Paths.sessions || f.pathExtension != "json" {
+                let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+                if Date().timeIntervalSince(m) > 3600 { try? fm.removeItem(at: f) }
+            }
+        }
+        // Resúmenes de días pasados: solo se enseña el de hoy.
+        let today = "stats-\(DayStats.key(Date()))"
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("stats-") && key != today { defaults.removeObject(forKey: key) }
     }
 
     /// Datos de ejemplo para `render-island`.
@@ -1035,26 +1066,49 @@ final class Store: ObservableObject {
         guard now.timeIntervalSince(lastLogRead) > 20 else { return }
         lastLogRead = now
         // Son hasta 3 MB: en el hilo principal daba tirones en las animaciones.
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let found = Self.localIdsFromLog()
-            DispatchQueue.main.async { self?.localIds.merge(found) { $1 } }
+        logQueue.async { [weak self] in
+            guard let self else { return }
+            let found = autoreleasepool { self.localIdsFromLog() }
+            guard !found.isEmpty else { return }
+            DispatchQueue.main.async { self.localIds.merge(found) { $1 } }
         }
     }
 
-    private static func localIdsFromLog() -> [String: String] {
+    private let logQueue = DispatchQueue(label: "claude-log", qos: .utility)
+    /// Hasta dónde se ha leído ya el registro (solo se toca en `logQueue`).
+    private var logSize: UInt64 = 0
+
+    private func localIdsFromLog() -> [String: String] {
         var ids: [String: String] = [:]
         let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Claude/main.log")
         guard let h = try? FileHandle(forReadingFrom: log) else { return ids }
         defer { try? h.close() }
         let end = (try? h.seekToEnd()) ?? 0
-        try? h.seek(toOffset: end > 3_000_000 ? end - 3_000_000 : 0)
-        guard let data = try? h.readToEnd() else { return ids }
-        // El corte puede caer a mitad de una letra: se decodifica sin exigir UTF-8 exacto.
-        let text = String(decoding: data, as: UTF8.self)
-        let regex = try? NSRegularExpression(pattern: "Mapping internal session (local_[0-9a-f-]+) to CLI session ([0-9a-f-]+)")
-        regex?.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { m, _, _ in
-            guard let m, let l = Range(m.range(at: 1), in: text), let c = Range(m.range(at: 2), in: text) else { return }
-            ids[String(text[c])] = String(text[l])
+        guard end != logSize else { return ids }
+        // La primera vez (o si el registro empieza de nuevo), los últimos 3 MB;
+        // después, lo añadido. Se solapan 256 bytes por si una línea quedó a medias.
+        let overlap = 256
+        let from = logSize == 0 || end < logSize ? (end > 3_000_000 ? end - 3_000_000 : 0) : logSize - min(logSize, UInt64(overlap))
+        try? h.seek(toOffset: from)
+        logSize = end
+        let marker = Data("Mapping internal session ".utf8)
+        var tail = Data()
+        var more = true
+        while more {
+            autoreleasepool {
+                guard let chunk = try? h.read(upToCount: 256 << 10), !chunk.isEmpty else { more = false; return }
+                let data = tail + chunk
+                var at = data.startIndex
+                while let r = data.range(of: marker, in: at..<data.endIndex) {
+                    at = r.upperBound
+                    // «local_<uuid> to CLI session <uuid>»
+                    let words = String(decoding: data[at..<min(at + 100, data.endIndex)], as: UTF8.self).split(separator: " ")
+                    guard words.count >= 5, words[0].hasPrefix("local_"), words[3] == "session" else { continue }
+                    let cli = words[4].prefix { $0.isHexDigit || $0 == "-" }
+                    if cli.count == 36 { ids[String(cli)] = String(words[0]) }
+                }
+                tail = Data(data.suffix(overlap))
+            }
         }
         return ids
     }
@@ -1067,7 +1121,12 @@ final class Store: ObservableObject {
         let before = acknowledged.count
         for s in sessions where s.isFinished { acknowledged.insert(s.turnKey) }
         if acknowledged.count != before {
-            UserDefaults.standard.set(Array(acknowledged.suffix(200)), forKey: "reviewed")
+            // La clave acaba en la hora de inicio: las de hace más de un día ya no salen.
+            acknowledged = acknowledged.filter { key in
+                guard let t = key.split(separator: "#").last.flatMap({ Double($0) }) else { return false }
+                return now.timeIntervalSince1970 - t < 86400 || sessions.contains { $0.turnKey == key }
+            }
+            UserDefaults.standard.set(Array(acknowledged), forKey: "reviewed")
         }
     }
 
@@ -1075,8 +1134,8 @@ final class Store: ObservableObject {
     /// botón de detener desaparece.
     private func applyChats(_ snap: ChatWatcher.Snapshot) {
         if snap != chatStatus { chatStatus = snap }
-        if let ctx = snap.context { UserDefaults.standard.set(ctx.window, forKey: "contextWindow") }
-        if let seen = snap.usage { saveUsage(seen) }
+        if let ctx = snap.context, ctx.window != knownContextWindow { UserDefaults.standard.set(ctx.window, forKey: "contextWindow") }
+        if let seen = snap.usage, usageNeedsSaving(seen) { saveUsage(seen) }
         let now = Date()
         for (path, title) in snap.active {
             if let existing = chats[path], existing.phase == .working {
@@ -1097,6 +1156,15 @@ final class Store: ObservableObject {
         }
         chats = chats.filter { _, c in c.phase == .working || now.timeIntervalSince(c.endedAt ?? now) < 2 * 3600 }
         refresh()
+    }
+
+    /// Se lee cada poco, pero al disco va solo si cambia o una vez por minuto.
+    private func usageNeedsSaving(_ seen: Usage) -> Bool {
+        if let last = lastUsageWrite, seen.updatedAt.timeIntervalSince(last.at) < 60,
+           last.usage.fiveHour?.used == seen.fiveHour?.used, last.usage.weekly?.used == seen.weekly?.used,
+           last.usage.fiveHour?.resetsAt == seen.fiveHour?.resetsAt, last.usage.weekly?.resetsAt == seen.weekly?.resetsAt { return false }
+        lastUsageWrite = (seen.updatedAt, seen)
+        return true
     }
 
     /// Guarda el uso (de la ventana de Claude), con la hora de renovación que
@@ -1196,15 +1264,21 @@ final class Store: ObservableObject {
     static func planSamples() -> [(at: Date, fiveHour: Double?, weekly: Double?)] {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
+        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if let memo = samplesMemo, memo.modified == modified { return memo.samples }
         guard let data = try? Data(contentsOf: url),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let samples = obj["samples"] as? [[String: Any]]
         else { return [] }
-        return samples.compactMap { s -> (at: Date, fiveHour: Double?, weekly: Double?)? in
+        let parsed = samples.compactMap { s -> (at: Date, fiveHour: Double?, weekly: Double?)? in
             guard let t = s["t"] as? Double, let u = s["u"] as? [String: Any] else { return nil }
             return (Date(timeIntervalSince1970: t / 1000), (u["fh"] as? NSNumber)?.doubleValue, (u["sd"] as? NSNumber)?.doubleValue)
         }.sorted { $0.at < $1.at }
+        samplesMemo = (modified, parsed)
+        return parsed
     }
+    /// Solo se usa en el hilo principal.
+    private static var samplesMemo: (modified: Date?, samples: [(at: Date, fiveHour: Double?, weekly: Double?)])?
 
     /// Cuándo se renueva la ventana de 5 horas, deducido del historial: la
     /// ventana empieza donde el porcentaje baja (o tras un hueco de más de
@@ -1228,8 +1302,12 @@ final class Store: ObservableObject {
     private func refresh() {
         now = Date()
         readLocalIds()
-        let freshUsage = readUsage()
-        if freshUsage != usage { usage = freshUsage }
+        // El uso cambia despacio: cada 4 s basta, y cada segundo si se está mirando.
+        if now.timeIntervalSince(lastUsageRead) >= (isHovering ? 1 : 4) {
+            lastUsageRead = now
+            let freshUsage = readUsage()
+            if freshUsage != usage { usage = freshUsage }
+        }
         // Al pasar del 90 % de las 5 horas, la mascota se cansa un momento.
         let near = usage?.fiveHour.map { $0.isKnown && $0.used >= 90 } ?? false
         if near && !wasNearLimit { tiredUntil = now.addingTimeInterval(6) }
@@ -1240,10 +1318,18 @@ final class Store: ObservableObject {
         var liveTrackers: Set<String> = []
 
         for file in files where file.pathExtension == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let id = obj["sessionId"] as? String
-            else { continue }
+            let modified = (try? fm.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date ?? .distantPast
+            let obj: [String: Any]
+            if let known = stateFiles[file.path], known.modified == modified {
+                obj = known.state
+            } else {
+                guard let data = try? Data(contentsOf: file),
+                      let fresh = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                else { continue }
+                stateFiles[file.path] = (modified, fresh)
+                obj = fresh
+            }
+            guard let id = obj["sessionId"] as? String else { continue }
 
             let updatedAt = (obj["updatedAt"] as? Double).map(Date.init(timeIntervalSince1970:)) ?? .distantPast
             // Estados viejos (una sesión cerrada sin aviso) se limpian solos.
@@ -1298,6 +1384,8 @@ final class Store: ObservableObject {
         }
 
         trackers = trackers.filter { liveTrackers.contains($0.key) }
+        let present = Set(files.map(\.path))
+        stateFiles = stateFiles.filter { present.contains($0.key) }
 
         // Contexto: el que enseña Claude para la sesión que tienes delante, o
         // el de la última respuesta del transcript con el tamaño de ventana visto.
@@ -1323,14 +1411,6 @@ final class Store: ObservableObject {
 }
 
 // MARK: - Formato (es-ES)
-
-func formatElapsed(_ t: TimeInterval) -> String {
-    let s = Int(t)
-    if s < 60 { return "\(s) s" }
-    let m = s / 60
-    if m < 60 { return String(format: "%d:%02d", m, s % 60) }
-    return String(format: "%d h %02d min", m / 60, m % 60)
-}
 
 func timeString(_ d: Date) -> String {
     let f = DateFormatter()
@@ -1402,82 +1482,6 @@ struct IslandShape: Shape {
     }
 }
 
-extension Color {
-    /// Azul marino, aclarado lo justo para leerse sobre el negro de la isla.
-    static let claude = Color(red: 0.36, green: 0.52, blue: 0.86)
-}
-
-/// El símbolo de Claude: una estrella de rayos finos. Gira despacio mientras
-/// trabaja.
-struct ClaudeMark: View {
-    var size: CGFloat = 13
-    var isActive = false
-
-    /// El logo de Claude (Resources/claude-logo.png) como plantilla, pintado en
-    /// azul marino. Si faltara el archivo, la estrella dibujada.
-    private static let image: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "claude-logo", withExtension: "png"),
-              let img = NSImage(contentsOf: url) else { return nil }
-        img.isTemplate = true
-        return img
-    }()
-
-    @ViewBuilder private var logo: some View {
-        if let image = Self.image {
-            Image(nsImage: image)
-                .renderingMode(.template)
-                .resizable()
-                .interpolation(.high)
-                .foregroundStyle(Color.claude)
-        } else {
-            StarShape().fill(Color.claude)
-        }
-    }
-
-    var body: some View {
-        TimelineView(.animation(paused: !isActive)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            logo
-                .frame(width: size, height: size)
-                .rotationEffect(.degrees(isActive ? (t * 40).truncatingRemainder(dividingBy: 360) : 0))
-        }
-    }
-}
-
-/// El símbolo de Claude: rayos gruesos de largo irregular que salen de un
-/// centro estrecho, con las puntas romas.
-struct StarShape: Shape {
-    var rays: Int = 11
-
-    private static let lengths: [CGFloat] = [1.0, 0.82, 0.94, 0.76, 0.98, 0.85, 0.9, 0.74, 1.0, 0.8, 0.92]
-    private static let jitter: [Double] = [0, 0.05, -0.04, 0.03, -0.02, 0.06, -0.05, 0.02, 0.04, -0.03, 0.01]
-
-    func path(in rect: CGRect) -> Path {
-        let c = CGPoint(x: rect.midX, y: rect.midY)
-        let r = min(rect.width, rect.height) / 2
-        var p = Path()
-        for i in 0..<rays {
-            let a = (Double(i) + Self.jitter[i % Self.jitter.count]) / Double(rays) * 2 * .pi - .pi / 2
-            let len = r * Self.lengths[i % Self.lengths.count]
-            let baseHalf = r * 0.035, tipHalf = r * 0.095
-            let dir = CGPoint(x: cos(a), y: sin(a)), nrm = CGPoint(x: -sin(a), y: cos(a))
-            func pt(_ d: CGFloat, _ w: CGFloat) -> CGPoint {
-                CGPoint(x: c.x + dir.x * d + nrm.x * w, y: c.y + dir.y * d + nrm.y * w)
-            }
-            p.move(to: pt(r * 0.12, -baseHalf))
-            p.addLine(to: pt(len - tipHalf, -tipHalf))
-            p.addQuadCurve(to: pt(len - tipHalf, tipHalf), control: pt(len + tipHalf * 0.4, 0))
-            p.addLine(to: pt(r * 0.12, baseHalf))
-            p.closeSubpath()
-        }
-        p.addEllipse(in: CGRect(x: c.x - r * 0.15, y: c.y - r * 0.15, width: r * 0.3, height: r * 0.3))
-        return p
-    }
-}
-
-// MARK: - Mascota
-
-/// Lo que hace la mascota: los cuatro estados originales.
 enum MascotState: Equatable {
     case idle, thinking, reading, writing
     case commanding, waving, sleeping, error
@@ -1502,29 +1506,39 @@ struct Mascot: View, Animatable {
     var body: some View {
         TimelineView(.periodic(from: .distantPast, by: Self.tick)) { context in
             let frame = Int(context.date.timeIntervalSinceReferenceDate / Self.tick)
-            let grid = Self.sprite(state, frame: frame)
-            Canvas { gc, _ in
-                for (r, row) in grid.enumerated() {
-                    for (c, ch) in row.enumerated() {
-                        guard let color = Self.color(ch) else { continue }
-                        // Un poco de solape para que no se vean juntas entre píxeles.
-                        var size = CGSize(width: pixel + 0.4, height: pixel + 0.4)
-                        var origin = CGPoint(x: CGFloat(c) * pixel, y: CGFloat(r) * pixel)
-                        if ch == "d" || ch == "z" { // puntos y zetas, más pequeños
-                            size = CGSize(width: pixel * 0.6, height: pixel * 0.6)
-                            origin.x += pixel * 0.2
-                            origin.y += pixel * 0.4
-                        } else if ch == "e" { // ojos cerrados: una raya
-                            size = CGSize(width: pixel + 0.4, height: pixel * 0.4)
-                            origin.y += pixel * 0.5
-                        }
-                        gc.fill(Path(CGRect(origin: origin, size: size)), with: .color(color))
-                    }
+            Image(decorative: Self.image(state, frame: frame, pixel: pixel), scale: 2)
+        }
+        .frame(width: CGFloat(Self.cols) * pixel, height: CGFloat(Self.rows) * pixel, alignment: .topLeading)
+        .accessibilityLabel("Claude")
+    }
+
+    /// El fotograma como imagen pequeña dibujada en memoria (unos 10 KB). Un
+    /// Canvas haría lo mismo, pero carga Metal: decenas de MB para 120 píxeles.
+    static func image(_ state: MascotState, frame: Int, pixel: CGFloat) -> CGImage {
+        let w = max(1, Int((CGFloat(cols) * pixel * 2).rounded(.up))), h = max(1, Int((CGFloat(rows) * pixel * 2).rounded(.up)))
+        let gc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                           space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        gc.translateBy(x: 0, y: CGFloat(h))
+        gc.scaleBy(x: 2, y: -2)
+        for (r, row) in sprite(state, frame: frame).enumerated() {
+            for (c, ch) in row.enumerated() {
+                guard let color = color(ch) else { continue }
+                // Un poco de solape para que no se vean juntas entre píxeles.
+                var size = CGSize(width: pixel + 0.4, height: pixel + 0.4)
+                var origin = CGPoint(x: CGFloat(c) * pixel, y: CGFloat(r) * pixel)
+                if ch == "d" || ch == "z" { // puntos y zetas, más pequeños
+                    size = CGSize(width: pixel * 0.6, height: pixel * 0.6)
+                    origin.x += pixel * 0.2
+                    origin.y += pixel * 0.4
+                } else if ch == "e" { // ojos cerrados: una raya
+                    size = CGSize(width: pixel + 0.4, height: pixel * 0.4)
+                    origin.y += pixel * 0.5
                 }
+                gc.setFillColor(NSColor(color).cgColor)
+                gc.fill(CGRect(origin: origin, size: size))
             }
         }
-        .frame(width: CGFloat(Self.cols) * pixel, height: CGFloat(Self.rows) * pixel)
-        .accessibilityLabel("Claude")
+        return gc.makeImage()!
     }
 
     static func color(_ ch: Character) -> Color? {
@@ -1688,71 +1702,6 @@ struct Mascot: View, Animatable {
     }
 }
 
-/// El estado a la derecha del notch: rosca, tick o aviso de permiso.
-struct CompactStatus: View {
-    let phase: Phase
-
-    var body: some View {
-        switch phase {
-        case .working:
-            Spinner(size: 13)
-        case .waiting:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.orange)
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.claude)
-                .transition(.scale.combined(with: .opacity))
-        case .stopped, .idle:
-            EmptyView()
-        }
-    }
-}
-
-struct Spinner: View {
-    var size: CGFloat = 14
-
-    var body: some View {
-        // TimelineView en vez de @State: gira una vuelta cada 0,9 s.
-        TimelineView(.animation) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            Circle()
-                .trim(from: 0, to: 0.72)
-                .stroke(Color.claude, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .frame(width: size - 2, height: size - 2)
-                .rotationEffect(.degrees(t.truncatingRemainder(dividingBy: 0.9) / 0.9 * 360))
-                .frame(width: size, height: size)
-        }
-    }
-}
-
-struct StatusIcon: View {
-    let phase: Phase
-    var size: CGFloat = 14
-
-    var body: some View {
-        switch phase {
-        case .working:
-            Spinner(size: size)
-        case .waiting:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(.orange)
-                .symbolEffect(.pulse)
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(.green)
-        case .stopped, .idle:
-            Image(systemName: "stop.circle.fill")
-                .font(.system(size: size, weight: .semibold))
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
 struct TokenLabel: View {
     let input: Int
     let output: Int
@@ -1794,8 +1743,13 @@ struct MenuIcon<Content: View>: View {
 }
 
 struct MenuSeparator: View {
-    var body: some View {
-        Rectangle().fill(.white.opacity(0.15)).frame(height: 1).padding(.vertical, 5)
+    var body: some View { Rectangle().fill(.white.opacity(0.1)).frame(height: 1) }
+}
+
+extension View {
+    /// Una tarjeta clara sobre el material, como los módulos del Centro de control.
+    func card() -> some View {
+        background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.09)))
     }
 }
 
@@ -1812,7 +1766,7 @@ struct MenuSection: View {
             }
         }
         .lineLimit(1)
-        .padding(.bottom, 1)
+        .padding(.horizontal, 4)
     }
 }
 
@@ -1957,7 +1911,8 @@ struct SessionRow: View {
                 PermissionPrompt(store: store, ask: ask).padding(.leading, 34)
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 10)
         .contentShape(Rectangle())
         .onTapGesture { store.open(session) }
         .help("Abrir en Claude")
@@ -2003,7 +1958,7 @@ struct PermissionPrompt: View {
                 }
                 .buttonStyle(.plain)
                 Button { store.respond(ask, allow: true) } label: {
-                    Text("Permitir").pill(fill: Color(nsColor: .controlAccentColor), text: .white)
+                    Text("Permitir").pill(fill: Color(red: 0.851, green: 0.467, blue: 0.341), text: .white)
                 }
                 .buttonStyle(.plain)
             }
@@ -2021,6 +1976,7 @@ final class PlanUsageCache {
 
     private let lock = NSLock()
     private var org: String?
+    private var paths: [String] = []
     private var memo: (path: String, modified: Date, reading: Reading?)?
     private let dir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Claude/Cache.noindex/Cache_Data")
@@ -2033,8 +1989,10 @@ final class PlanUsageCache {
         // Entre las entradas posibles, la más reciente que se pueda leer.
         let fm = FileManager.default
         var candidates: [(String, Date)] = []
-        for q in Self.queries {
-            let path = dir.appendingPathComponent(Self.fileName("1/0/https://claude.ai/api/organizations/\(org)/usage\(q)")).path
+        if paths.isEmpty {
+            paths = Self.queries.map { dir.appendingPathComponent(Self.fileName("1/0/https://claude.ai/api/organizations/\(org)/usage\($0)")).path }
+        }
+        for path in paths {
             if let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date { candidates.append((path, m)) }
         }
         for (path, modified) in candidates.sorted(by: { $0.1 > $1.1 }) {
@@ -2069,14 +2027,14 @@ final class PlanUsageCache {
 
     private static func read(_ path: String, at modified: Date) -> Reading? {
         guard let d = FileManager.default.contents(atPath: path), d.count > 24 else { return nil }
-        let bytes = [UInt8](d)
+        let bytes = d
         let keyLength = Int(bytes[12]) | Int(bytes[13]) << 8 | Int(bytes[14]) << 16 | Int(bytes[15]) << 24
         let start = 24 + keyLength
         let eof: [UInt8] = [0xd8, 0x41, 0x0d, 0x97, 0x45, 0x6f, 0xfa, 0xf4]
         guard start < bytes.count,
-              let end = (start...(bytes.count - 8)).first(where: { Array(bytes[$0..<($0 + 8)]) == eof })
+              let end = d.range(of: Data(eof), in: (d.startIndex + start)..<d.endIndex)?.lowerBound
         else { return nil }
-        let body = Data(bytes[start..<end])
+        let body = Data(d[start..<end])
         let headers = String(decoding: bytes[end...], as: UTF8.self).lowercased()
         let json: Data?
         if headers.contains("content-encoding:zstd") { json = try? Zstd.decompress(body) }
@@ -2098,7 +2056,7 @@ final class PlanUsageCache {
     }
 
     private static func brotli(_ src: Data) -> Data? {
-        let capacity = 4 << 20
+        let capacity = 256 << 10 // la respuesta son unos pocos KB
         var dst = [UInt8](repeating: 0, count: capacity)
         let n = src.withUnsafeBytes { s in
             compression_decode_buffer(&dst, capacity, s.bindMemory(to: UInt8.self).baseAddress!, src.count, nil, COMPRESSION_BROTLI)
@@ -2113,40 +2071,47 @@ struct UsageView: View {
     let now: Date
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            MenuSection(title: "Uso del plan")
-            row(title: "Sesión de 5 horas", icon: "clock", window: usage?.fiveHour)
-            row(title: "Semana", icon: "calendar", window: usage?.weekly)
+        HStack(spacing: 8) {
+            meter(title: "5 horas", icon: "clock", window: usage?.fiveHour)
+            meter(title: "Semana", icon: "calendar", window: usage?.weekly)
         }
     }
 
-    private func row(title: String, icon: String, window raw: Usage.Window?) -> some View {
+    private func meter(title: String, icon: String, window raw: Usage.Window?) -> some View {
         let window = raw?.isKnown == true ? raw : nil
         let used = min(max(window?.used ?? 0, 0), 100)
         let isLow = used >= 90
-        let tint: Color = isLow ? .red : used >= 70 ? .orange : .white
-        return HStack(spacing: 8) {
-            MenuIcon { Image(systemName: icon) }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 13)).foregroundStyle(.white)
-                Text((isLow ? "Queda poco · " : "") + caption(raw))
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundStyle(isLow ? Color.orange : .white.opacity(0.55))
+        let tint: Color = isLow ? .red : used >= 70 ? .orange : .green
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.55))
+                Text(isLow ? "\(title) · queda poco" : title).font(.system(size: 13)).foregroundStyle(.white)
+                Spacer(minLength: 4)
+                Text(window.map { "\(Int($0.used.rounded())) %" } ?? "—")
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(window == nil ? Color.white.opacity(0.55) : tint)
             }
-            .lineLimit(1)
-            Spacer(minLength: 8)
-            Text(window.map { "\(Int($0.used.rounded())) %" } ?? "—")
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundStyle(window == nil || tint == .white ? Color.white.opacity(0.55) : tint)
+            .frame(height: 16) // los dos iconos no miden lo mismo
             // Barra propia: ProgressView no toma el color en este panel.
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.18))
-                Capsule().fill(tint.opacity(tint == .white ? 0.75 : 1)).frame(width: max(5, 44 * used / 100))
-                    .opacity(window == nil ? 0 : 1)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.16))
+                    Capsule().fill(tint).frame(width: max(5, g.size.width * used / 100))
+                        .opacity(window == nil ? 0 : 1)
+                }
             }
-            .frame(width: 44, height: 5)
+            .frame(height: 5)
+            Text(caption(raw))
+                .font(.system(size: 11).monospacedDigit())
+                .foregroundStyle(.white.opacity(0.55))
+                .minimumScaleFactor(0.8)
+                .frame(height: 14)
         }
-        .padding(.vertical, 3)
+        .lineLimit(1)
+        .padding(.vertical, 8)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity)
+        .card()
     }
 
     private func caption(_ window: Usage.Window?) -> String {
@@ -2182,7 +2147,7 @@ struct IslandView: View {
     let notch: CGSize
 
     private let side: CGFloat = 30
-    private let expandedWidth: CGFloat = 380
+    private let expandedWidth: CGFloat = 420
 
     private enum Mode: Equatable { case hidden, compact, expanded }
 
@@ -2214,7 +2179,7 @@ struct IslandView: View {
                     .opacity(mode == .expanded ? 1 : 0)
                     .allowsHitTesting(false)
             }
-            .shadow(color: .black.opacity(mode == .expanded ? 0.35 : 0), radius: 18, y: 8)
+            .shadow(color: .black.opacity(mode == .expanded ? 0.35 : 0), radius: mode == .expanded ? 18 : 0, y: 8)
             .background(GeometryReader { g in
                 Color.clear
                     .onAppear { store.reportSize(g.size) }
@@ -2248,7 +2213,7 @@ struct IslandView: View {
                 .overlay(alignment: .leading) {
                     // El título va pegado a la mascota: así no se pisan al abrir.
                     Text("Claude")
-                        .font(.system(size: 13, weight: .bold))
+                        .font(.system(size: 14, weight: .semibold, design: .serif))
                         .foregroundStyle(.white)
                         .fixedSize()
                         .offset(x: size.width + 8)
@@ -2286,13 +2251,13 @@ struct IslandView: View {
 
     private var expanded: some View {
         let rows = store.visible
-        return VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 6) {
             // El sitio de la cabecera: la mascota y el título los pone `mascot`.
             Color.clear.frame(height: notch.height)
-            MenuSeparator()
 
+            MenuSection(title: "Uso del plan")
             UsageView(usage: store.usage, now: store.now)
-            MenuSeparator()
+                .padding(.bottom, 4)
 
             if store.chatStatus.isRunning && !store.chatStatus.isTrusted {
                 Button {
@@ -2305,31 +2270,41 @@ struct IslandView: View {
                         Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
                     }
                     .foregroundStyle(.white)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .card()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                MenuSeparator()
+                .padding(.bottom, 4)
             }
 
             MenuSection(title: "Tareas", trailing: todaySummary)
-            if rows.isEmpty {
-                Text("No hay tareas en curso")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .padding(.vertical, 5)
-            } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if rows.isEmpty {
+                    Text("No hay tareas en curso")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
                 ForEach(rows.prefix(5)) { s in
-                    SessionRow(store: store, session: s)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    VStack(spacing: 0) {
+                        if s.id != rows.first?.id { MenuSeparator().padding(.leading, 44) }
+                        SessionRow(store: store, session: s)
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
                 if rows.count > 5 {
+                    MenuSeparator().padding(.leading, 44)
                     Text("y \(rows.count - 5) más")
                         .font(.system(size: 11))
                         .foregroundStyle(.white.opacity(0.55))
-                        .padding(.leading, 34)
+                        .padding(.vertical, 6)
+                        .padding(.leading, 44)
                 }
             }
-            MenuSeparator()
+            .card()
 
             Button { openClaude() } label: {
                 Text("Abrir Claude…")
@@ -2337,11 +2312,12 @@ struct IslandView: View {
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 3)
+                    .padding(.horizontal, 4)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .frame(width: expandedWidth)
         .transition(.opacity)
@@ -2509,9 +2485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
 
         store.start()
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-            self?.trackPointer()
-        }
+        watchPointer(every: 0.1)
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -2619,8 +2593,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Con el cursor lejos se mira 10 veces por segundo; cerca de la isla, 30.
+    private func watchPointer(every interval: TimeInterval) {
+        guard hoverTimer?.timeInterval != interval else { return }
+        hoverTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.trackPointer() }
+        timer.tolerance = interval / 5
+        hoverTimer = timer
+    }
+
     /// La ventana es transparente y deja pasar el ratón salvo sobre la isla.
     private func trackPointer() {
+        let pointer = NSEvent.mouseLocation, area = panel.frame
+        let isNear = store.isHovering || (abs(pointer.x - area.midX) < 320 && area.maxY - pointer.y < 220 && area.maxY - pointer.y > -5)
+        watchPointer(every: isNear ? 1.0 / 30 : 0.1)
         if Date().timeIntervalSince(lastFullscreenCheck) > 1 {
             lastFullscreenCheck = Date()
             let hide = store.hideInFullscreen && isFullscreenAppInFront()
@@ -2629,7 +2615,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSAnimationContext.runAnimationGroup { $0.duration = 0.25; panel.animator().alphaValue = hide ? 0 : 1 }
             }
         }
-        if Date().timeIntervalSince(lastOverviewCheck) > 0.15 { checkOverview() }
+        // Lejos de la isla no importa si está abierto Mission Control.
+        if isNear || isOverviewOpen, Date().timeIntervalSince(lastOverviewCheck) > 0.15 { checkOverview() }
         if isHiddenForFullscreen || isOverviewOpen {
             panel.ignoresMouseEvents = true
             return
@@ -2775,7 +2762,7 @@ func runDebugAX() -> Never {
             .overlay(alignment: .top) {
                 IslandShape(bottomRadius: 10, ear: 0).fill(.black).frame(width: notch.width, height: notch.height)
             }
-            .frame(width: 460, height: 440, alignment: .top)
+            .frame(width: 500, height: 460, alignment: .top)
     }
     let view = HStack(spacing: 0) { shot(false); shot(true) }
         .background(LinearGradient(colors: [Color(red: 0.25, green: 0.45, blue: 0.75), Color(red: 0.75, green: 0.45, blue: 0.55), Color(red: 0.95, green: 0.7, blue: 0.45)],

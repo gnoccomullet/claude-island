@@ -21,10 +21,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-swiftc -O -swift-version 5 -parse-as-library -target arm64-apple-macos14 \
+# Optimizada para ocupar poco, sin código sin usar ni símbolos.
+swiftc -Osize -wmo -swift-version 5 -parse-as-library -target arm64-apple-macos14 \
+  -Xlinker -dead_strip -Xlinker -no_exported_symbols \
   Sources/*.swift -o "$APP/Contents/MacOS/ClaudeIsland"
-mkdir -p "$APP/Contents/Resources"
-cp Resources/*.png "$APP/Contents/Resources/"
+strip "$APP/Contents/MacOS/ClaudeIsland"
 # Firma con un certificado propio y fijo, para que macOS reconozca siempre la
 # misma app y conserve el permiso de Accesibilidad entre compilaciones.
 if security find-certificate -c "Claude Island Local" >/dev/null 2>&1; then
@@ -36,7 +37,8 @@ mkdir -p ~/Applications
 # Cierra la isla antes de cambiarla (cambiar una app abierta hace que macOS la mate).
 pkill -TERM -x ClaudeIsland 2>/dev/null && sleep 1 || true
 rm -rf ~/Applications/"Claude Island.app"
-cp -R "$APP" ~/Applications/
+mv "$APP" ~/Applications/
+rm -rf build
 # Carga el agente de inicio (~/Library/LaunchAgents), que abre la isla al momento,
 # al iniciar sesión y otra vez si se cierra por un fallo.
 ~/Applications/"Claude Island.app"/Contents/MacOS/ClaudeIsland login-refresh || true
