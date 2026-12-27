@@ -880,6 +880,26 @@ final class Store: ObservableObject {
         }
     }
 
+    /// Datos de ejemplo para `render-island`.
+    func loadPreview(permission: Bool) {
+        now = Date()
+        isHovering = true
+        usage = Usage(fiveHour: .init(used: 25, resetsAt: now.addingTimeInterval(2 * 3600)),
+                      weekly: .init(used: 78, resetsAt: now.addingTimeInterval(3 * 86400)), updatedAt: now)
+        today = DayStats(day: DayStats.key(now), tasks: 6, tokens: 1_840_000, seconds: 5400)
+        let start = now.addingTimeInterval(-300)
+        var list = [
+            Session(id: "a", name: "Claude Island", phase: .working, turnStartedAt: start, inputTokens: 128_000, outputTokens: 9_400, activity: "commanding", contextTokens: 86_000, contextWindow: 200_000),
+            Session(id: "b", name: "Ideas para el viaje", phase: .working, turnStartedAt: start, isChat: true),
+            Session(id: "c", name: "Plantilla de Excel", phase: .done, turnStartedAt: start, endedAt: now.addingTimeInterval(-60), summary: "La plantilla ya se rellena sola y los gráficos se conservan.", inputTokens: 54_000, outputTokens: 3_100),
+        ]
+        if permission {
+            list[1] = Session(id: "d", name: "Web personal", phase: .waiting, turnStartedAt: start, inputTokens: 31_000, outputTokens: 2_200,
+                              permission: PermissionAsk(id: "x", tool: "Bash", detail: "npm install && npm run build"))
+        }
+        sessions = list
+    }
+
     func reportSize(_ size: CGSize) {
         if size != islandSize { islandSize = size }
     }
@@ -1757,6 +1777,108 @@ struct TightLabel: LabelStyle {
     }
 }
 
+// Las piezas de la isla desplegada, con las medidas de los menús de la barra
+// de macOS (Wi-Fi, Bluetooth…): icono en círculo de 26, texto de 13,
+// secciones con título gris y líneas finas entre ellas.
+
+struct MenuIcon<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white)
+            .frame(width: 26, height: 26)
+            .background(Circle().fill(.white.opacity(0.15)))
+    }
+}
+
+struct MenuSeparator: View {
+    var body: some View {
+        Rectangle().fill(.white.opacity(0.15)).frame(height: 1).padding(.vertical, 5)
+    }
+}
+
+struct MenuSection: View {
+    let title: String
+    var trailing: String?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
+            Spacer(minLength: 8)
+            if let trailing {
+                Text(trailing).font(.system(size: 11).monospacedDigit()).foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .lineLimit(1)
+        .padding(.bottom, 1)
+    }
+}
+
+/// El fondo: negro como el notch arriba y, al desplegarse, el material
+/// translúcido de los menús de macOS por debajo.
+struct IslandBackground: View {
+    let isExpanded: Bool
+    let header: CGFloat
+    @Environment(\.isIslandPreview) private var isPreview
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if isExpanded {
+                ZStack(alignment: .top) {
+                    if isPreview { Color(white: 0.13).opacity(0.8) } else { MenuMaterial(); Color.black.opacity(0.28) }
+                    LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45), .init(color: .clear, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: header * 2)
+                }
+                // Al cerrar, el material espera a que el negro lo tape.
+                .transition(.asymmetric(insertion: .identity, removal: .opacity.animation(.easeIn(duration: 0.12).delay(0.25))))
+            }
+            Color.black.opacity(isExpanded ? 0 : 1)
+        }
+    }
+}
+
+private struct IslandPreviewKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var isIslandPreview: Bool {
+        get { self[IslandPreviewKey.self] }
+        set { self[IslandPreviewKey.self] = newValue }
+    }
+}
+
+/// El desenfoque de lo que hay detrás de la ventana, recortado con la silueta.
+struct MenuMaterial: NSViewRepresentable {
+    static let bottomRadius: CGFloat = 20
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        v.appearance = NSAppearance(named: .darkAqua)
+        v.maskImage = Self.mask
+        return v
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+
+    private static let mask: NSImage = {
+        let size = NSSize(width: 80, height: 80)
+        let image = NSImage(size: size, flipped: true) { rect in
+            guard let gc = NSGraphicsContext.current?.cgContext else { return false }
+            gc.addPath(IslandShape(bottomRadius: bottomRadius).path(in: rect).cgPath)
+            gc.setFillColor(.black)
+            gc.fillPath()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: 32, left: 32, bottom: 32, right: 32)
+        image.resizingMode = .stretch
+        return image
+    }()
+}
+
 struct SessionRow: View {
     @ObservedObject var store: Store
     let session: Session
@@ -1779,66 +1901,63 @@ struct SessionRow: View {
         }
     }
 
+    /// Debajo del nombre: el estado y, según el caso, el resumen o el contexto.
+    private var subtitle: String {
+        if let detail, !detail.isEmpty, session.permission == nil || !store.approveFromIsland {
+            return session.phase == .waiting ? detail : "\(statusText) · \(detail)"
+        }
+        if session.isChat { return "\(statusText) · \(session.browser == nil ? "Chat" : "Chat web")" }
+        if let pct = session.contextPercent { return "\(statusText) · Contexto \(pct) %" }
+        return statusText
+    }
+
+    private var subtitleColor: Color {
+        if session.phase == .waiting { return .orange }
+        if !session.isFinished, let pct = session.contextPercent, pct >= 85 { return pct >= 92 ? .red : .orange }
+        return .white.opacity(0.55)
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Mascot(state: session.mascot(now: store.now), pixel: 1.5)
-                .frame(width: 18, height: 15)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                // Sin círculo: la mascota va directa sobre el panel, en el
+                // mismo hueco que los iconos para que los textos se alineen.
+                Mascot(state: session.mascot(now: store.now), pixel: 2)
+                    .frame(width: 26, height: 26)
+                VStack(alignment: .leading, spacing: 1) {
                     Text(session.name)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(statusText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(session.phase == .waiting ? Color.orange : Color.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
+                    Text(subtitle)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(session.isFinished ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                if let ask = session.permission, store.approveFromIsland {
-                    PermissionPrompt(store: store, ask: ask)
+                Spacer(minLength: 8)
+                if !session.isChat {
+                    TokenLabel(input: session.inputTokens, output: session.outputTokens).fixedSize()
                 }
-                HStack {
-                    if session.permission == nil || !store.approveFromIsland, let detail, !detail.isEmpty {
-                        Text(detail)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
+                if session.isFinished {
+                    Button {
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { store.dismiss(session) }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 8)
-                    if session.isChat {
-                        Label(session.browser == nil ? "Chat" : "Chat web", systemImage: session.browser == nil ? "bubble.left" : "safari")
-                            .labelStyle(TightLabel())
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        if let pct = session.contextPercent {
-                            Text("Contexto \(pct) %")
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(pct >= 92 ? Color.red : pct >= 85 ? Color.orange : Color.secondary)
-                                .help("Al acercarse al 92 % la sesión se compacta")
-                        }
-                        TokenLabel(input: session.inputTokens, output: session.outputTokens)
-                    }
+                    .buttonStyle(.plain)
+                    .help("Quitar")
                 }
             }
-            if session.isFinished {
-                Button {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { store.dismiss(session) }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
-                        .background(Circle().fill(.white.opacity(0.1)))
-                }
-                .buttonStyle(.plain)
-                .help("Quitar")
+            if let ask = session.permission, store.approveFromIsland {
+                PermissionPrompt(store: store, ask: ask).padding(.leading, 34)
             }
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.06)))
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
         .onTapGesture { store.open(session) }
         .help("Abrir en Claude")
@@ -1875,7 +1994,7 @@ struct PermissionPrompt: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(7)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.black.opacity(0.5)))
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(.black.opacity(0.3)))
             }
             HStack(spacing: 8) {
                 Spacer()
@@ -1884,7 +2003,7 @@ struct PermissionPrompt: View {
                 }
                 .buttonStyle(.plain)
                 Button { store.respond(ask, allow: true) } label: {
-                    Text("Permitir").pill(fill: Color(red: 0.851, green: 0.467, blue: 0.341), text: .white)
+                    Text("Permitir").pill(fill: Color(nsColor: .controlAccentColor), text: .white)
                 }
                 .buttonStyle(.plain)
             }
@@ -1994,45 +2113,40 @@ struct UsageView: View {
     let now: Date
 
     var body: some View {
-        HStack(spacing: 14) {
-            meter(title: "5 horas", window: usage?.fiveHour)
-            meter(title: "Semana", window: usage?.weekly)
+        VStack(alignment: .leading, spacing: 0) {
+            MenuSection(title: "Uso del plan")
+            row(title: "Sesión de 5 horas", icon: "clock", window: usage?.fiveHour)
+            row(title: "Semana", icon: "calendar", window: usage?.weekly)
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 10)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.white.opacity(0.06)))
     }
 
-    private func meter(title: String, window raw: Usage.Window?) -> some View {
+    private func row(title: String, icon: String, window raw: Usage.Window?) -> some View {
         let window = raw?.isKnown == true ? raw : nil
         let used = min(max(window?.used ?? 0, 0), 100)
-        let tint: Color = used >= 90 ? .red : used >= 70 ? .orange : .green
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 4)
-                Text(window.map { "\(Int($0.used.rounded())) %" } ?? "—")
-                    .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(window == nil ? Color.secondary : tint)
+        let isLow = used >= 90
+        let tint: Color = isLow ? .red : used >= 70 ? .orange : .white
+        return HStack(spacing: 8) {
+            MenuIcon { Image(systemName: icon) }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.system(size: 13)).foregroundStyle(.white)
+                Text((isLow ? "Queda poco · " : "") + caption(raw))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(isLow ? Color.orange : .white.opacity(0.55))
             }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(window.map { "\(Int($0.used.rounded())) %" } ?? "—")
+                .font(.system(size: 13).monospacedDigit())
+                .foregroundStyle(window == nil || tint == .white ? Color.white.opacity(0.55) : tint)
             // Barra propia: ProgressView no toma el color en este panel.
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.12))
-                    Capsule().fill(tint).frame(width: max(4, g.size.width * used / 100))
-                        .opacity(window == nil ? 0 : 1)
-                }
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.18))
+                Capsule().fill(tint.opacity(tint == .white ? 0.75 : 1)).frame(width: max(5, 44 * used / 100))
+                    .opacity(window == nil ? 0 : 1)
             }
-            .frame(height: 5)
-            Text(caption(raw))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            .frame(width: 44, height: 5)
         }
-        .frame(maxWidth: .infinity)
+        .padding(.vertical, 3)
     }
 
     private func caption(_ window: Usage.Window?) -> String {
@@ -2068,7 +2182,7 @@ struct IslandView: View {
     let notch: CGSize
 
     private let side: CGFloat = 30
-    private let expandedWidth: CGFloat = 470
+    private let expandedWidth: CGFloat = 380
 
     private enum Mode: Equatable { case hidden, compact, expanded }
 
@@ -2091,8 +2205,15 @@ struct IslandView: View {
         ZStack(alignment: .top) { content }
             .overlay(alignment: .topLeading) { mascot }
             .padding(.horizontal, 6) // las "orejas" de la silueta
-            .background(.black)
-            .clipShape(IslandShape(bottomRadius: mode == .expanded ? 24 : notch.height / 2.4))
+            .background(IslandBackground(isExpanded: mode == .expanded, header: notch.height))
+            .clipShape(IslandShape(bottomRadius: mode == .expanded ? MenuMaterial.bottomRadius : notch.height / 2.4))
+            .overlay {
+                // El filo claro de los menús, que se pierde al llegar al notch.
+                IslandShape(bottomRadius: mode == .expanded ? MenuMaterial.bottomRadius : notch.height / 2.4)
+                    .stroke(LinearGradient(colors: [.clear, .white.opacity(0.22)], startPoint: .top, endPoint: .center), lineWidth: 0.5)
+                    .opacity(mode == .expanded ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
             .shadow(color: .black.opacity(mode == .expanded ? 0.35 : 0), radius: 18, y: 8)
             .background(GeometryReader { g in
                 Color.clear
@@ -2127,7 +2248,7 @@ struct IslandView: View {
                 .overlay(alignment: .leading) {
                     // El título va pegado a la mascota: así no se pisan al abrir.
                     Text("Claude")
-                        .font(.system(size: 13, weight: .semibold, design: .serif))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .fixedSize()
                         .offset(x: size.width + 8)
@@ -2157,58 +2278,45 @@ struct IslandView: View {
         Color.clear.frame(width: notch.width + 2 * side, height: notch.height)
     }
 
+    private var todaySummary: String? {
+        let t = store.today
+        guard t.tasks > 0 else { return nil }
+        return "Hoy: \(t.tasks) \(t.tasks == 1 ? "tarea" : "tareas") · \(formatTokens(t.tokens)) tokens · \(formatDuration(t.seconds))"
+    }
+
     private var expanded: some View {
         let rows = store.visible
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 0) {
             // El sitio de la cabecera: la mascota y el título los pone `mascot`.
             Color.clear.frame(height: notch.height)
+            MenuSeparator()
 
             UsageView(usage: store.usage, now: store.now)
-
-            if let five = store.usage?.fiveHour, five.isKnown, five.used >= 90 {
-                Label {
-                    Text(five.resetsAt.map { "Queda poco del límite de 5 horas · se renueva a las \(timeString($0))" } ?? "Queda poco del límite de 5 horas")
-                } icon: {
-                    Image(systemName: "battery.25percent")
-                }
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 4)
-            }
-
-            if store.today.tasks > 0 {
-                Text("Hoy · \(store.today.tasks) \(store.today.tasks == 1 ? "tarea" : "tareas") · \(formatTokens(store.today.tokens)) tokens · \(formatDuration(store.today.seconds))")
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-            }
+            MenuSeparator()
 
             if store.chatStatus.isRunning && !store.chatStatus.isTrusted {
                 Button {
                     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                        Text("Permite Accesibilidad para ver también los chats")
-                            .foregroundStyle(.secondary)
+                        MenuIcon { Image(systemName: "hand.raised.fill").foregroundStyle(.orange) }
+                        Text("Permite Accesibilidad para ver los chats").font(.system(size: 13))
                         Spacer()
-                        Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.55))
                     }
-                    .font(.system(size: 11.5))
-                    .padding(.vertical, 7)
-                    .padding(.horizontal, 10)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.06)))
+                    .foregroundStyle(.white)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                MenuSeparator()
             }
 
+            MenuSection(title: "Tareas", trailing: todaySummary)
             if rows.isEmpty {
                 Text("No hay tareas en curso")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .padding(.vertical, 5)
             } else {
                 ForEach(rows.prefix(5)) { s in
                     SessionRow(store: store, session: s)
@@ -2217,13 +2325,24 @@ struct IslandView: View {
                 if rows.count > 5 {
                     Text("y \(rows.count - 5) más")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.leading, 34)
                 }
             }
+            MenuSeparator()
+
+            Button { openClaude() } label: {
+                Text("Abrir Claude…")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 8)
         .frame(width: expandedWidth)
         .transition(.opacity)
     }
@@ -2363,7 +2482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: IslandPanel!
     private var hoverTimer: Timer?
     private var leftAt: Date?
-    private let panelSize = CGSize(width: 640, height: 520)
+    private let panelSize = CGSize(width: 640, height: 620)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // La primera vez, se apunta para abrirse al iniciar sesión (se puede
@@ -2645,6 +2764,30 @@ func runDebugAX() -> Never {
     exit(0)
 }
 
+/// Dibuja la isla desplegada con datos de ejemplo (el desenfoque es simulado).
+@MainActor func renderIsland() -> Never {
+    func shot(_ permission: Bool) -> some View {
+        let store = Store()
+        store.loadPreview(permission: permission)
+        let notch = CGSize(width: 185, height: 32)
+        return IslandView(store: store, notch: notch)
+            .environment(\.isIslandPreview, true)
+            .overlay(alignment: .top) {
+                IslandShape(bottomRadius: 10, ear: 0).fill(.black).frame(width: notch.width, height: notch.height)
+            }
+            .frame(width: 460, height: 440, alignment: .top)
+    }
+    let view = HStack(spacing: 0) { shot(false); shot(true) }
+        .background(LinearGradient(colors: [Color(red: 0.25, green: 0.45, blue: 0.75), Color(red: 0.75, green: 0.45, blue: 0.55), Color(red: 0.95, green: 0.7, blue: 0.45)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+    let r = ImageRenderer(content: view)
+    r.scale = 2
+    if let cg = r.cgImage, let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+        try? png.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    }
+    exit(0)
+}
+
 /// Un GIF animado con todas las animaciones de la mascota, con su nombre.
 @MainActor func renderGIF() -> Never {
     let states: [(MascotState, String)] = [
@@ -2702,6 +2845,7 @@ struct ClaudeIslandMain {
         case "statusline": runStatusline()
         case "debug-ax": runDebugAX()
         case "render-mascot": renderMascot()
+        case "render-island": renderIsland()
         case "login-refresh":
             LoginAgent.reinstall()
             exit(0)
