@@ -22,6 +22,15 @@ enum Paths {
     static let usage = root.appendingPathComponent("usage.json")
 }
 
+/// Fecha y tamaño de un archivo. `attributesOfItem` lee además los atributos
+/// extendidos, que aquí no hacen falta y se consultan varias veces por segundo.
+func fileInfo(_ path: String) -> (modified: Date, size: Int64)? {
+    var st = stat()
+    guard stat(path, &st) == 0 else { return nil }
+    let t = st.st_mtimespec
+    return (Date(timeIntervalSince1970: Double(t.tv_sec) + Double(t.tv_nsec) / 1e9), Int64(st.st_size))
+}
+
 // MARK: - Modo línea de estado
 //
 // Claude Code pasa a la línea de estado el uso de los límites del plan
@@ -409,9 +418,9 @@ final class TranscriptTracker {
     var outputTokens: Int { usage.values.reduce(0) { $0 + $1.output } }
 
     func poll() {
-        guard let info = try? FileManager.default.attributesOfItem(atPath: path) else { return }
-        lastModified = info[.modificationDate] as? Date
-        let end = (info[.size] as? NSNumber)?.int64Value ?? 0
+        guard let info = fileInfo(path) else { return }
+        lastModified = info.modified
+        let end = info.size
         if end < offset { offset = 0; pending = Data() }
         guard end > offset, let handle = FileHandle(forReadingAtPath: path) else { return }
         defer { try? handle.close() }
@@ -551,71 +560,209 @@ final class ChatWatcher {
             report(snap)
             return
         }
+        let open = Self.browsers.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+        let pids = Set((open + (claude.map { [$0] } ?? [])).map(\.processIdentifier))
+        known = known.filter { pids.contains($0.key) } // apps que ya se cerraron
         if let claude { scanApp(claude, isClaude: true, into: &snap) }
-        for id in Self.browsers {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
-                scanApp(app, isClaude: false, into: &snap)
-            }
-        }
+        for app in open { scanApp(app, isClaude: false, into: &snap) }
         report(snap)
     }
 
+    /// Una página web abierta en una ventana y lo último que se leyó de ella.
+    private struct Page {
+        let area: AXUIElement
+        var url: URL?
+        /// «Contexto 306.5 k / 400 k (77%)»
+        var contextLabel: String?
+        /// «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.»
+        var usageLabel: String?
+    }
+
+    /// Lo que se recuerda de cada app entre pasadas.
+    private struct Known {
+        var windows: [AXUIElement] = []
+        var pages: [Page] = []
+        var urls: Set<String> = []
+        var readAt = Date.distantPast
+        var urlsChangedAt = Date.distantPast
+    }
+    private var known: [pid_t: Known] = [:]
+
+    /// Recorrer una página entera es caro (también para Claude, que responde a
+    /// cada consulta), y el contexto y el uso cambian despacio.
+    private static let readInterval: TimeInterval = 8
+    /// Tras cambiar de página se lee en todas las pasadas durante un momento:
+    /// la dirección cambia antes que el contenido.
+    private static let settleTime: TimeInterval = 6
+
     private func scanApp(_ app: NSRunningApplication, isClaude: Bool, into snap: inout Snapshot) {
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        if !enabledPIDs.contains(app.processIdentifier) {
+        let pid = app.processIdentifier
+        let root = AXUIElementCreateApplication(pid)
+        if !enabledPIDs.contains(pid) {
             // Electron y Chrome solo construyen su árbol accesible si se lo piden.
             AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            enabledPIDs.insert(app.processIdentifier)
+            enabledPIDs.insert(pid)
         }
 
-        for window in windows(of: root) {
-            var budget = isClaude ? 20000 : 4000
-            for area in webAreas(in: window, budget: &budget, nested: isClaude) {
-                guard let url = attr(area, "AXURL") as? URL ?? (attr(area, "AXURL") as? String).flatMap(URL.init(string:))
-                else { continue }
-                let path = url.path
-                // En los navegadores, solo las pestañas de claude.ai.
-                if !isClaude {
-                    guard let host = url.host, host == "claude.ai" || host.hasSuffix(".claude.ai") else { continue }
-                }
+        var state = known[pid] ?? Known()
+        let now = Date()
+        let windows = windows(of: root)
+        var mustRead = now.timeIntervalSince(state.readAt) >= Self.readInterval
+            || now.timeIntervalSince(state.urlsChangedAt) < Self.settleTime
 
-                // El contexto de la sesión de Code que se ve.
-                if isClaude, path.hasPrefix("/epitaxy/") {
-                    var ctxBudget = 20000
-                    if let label = findLabel(area, budget: &ctxBudget, matching: { $0.lowercased().hasPrefix("contexto") || $0.lowercased().hasPrefix("context") }),
-                       let parsed = Self.parseContextLabel(label) {
-                        snap.context = SeenContext(localId: String(path.dropFirst("/epitaxy/".count)), used: parsed.used, window: parsed.window)
+        if isClaude {
+            // Las mismas ventanas y las mismas direcciones: valen las páginas de antes.
+            if !mustRead {
+                mustRead = windows.count != state.windows.count
+                    || !zip(windows, state.windows).allSatisfy { CFEqual($0, $1) }
+                    || state.pages.contains { page in
+                        guard let url = pageURL(page.area) else { return true }
+                        return url != page.url
                     }
+            }
+            if mustRead {
+                state.pages = []
+                for window in windows {
+                    var budget = 20000
+                    collectPages(window, into: &state.pages, inside: [], nested: true, budget: &budget)
                 }
-
-                // El botón de uso junto al cuadro de texto de Code:
-                // «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.»
-                var usageBudget = 20000
-                if let label = findUsageLabel(area, budget: &usageBudget),
-                   let usage = Self.parseUsageLabel(label) {
-                    snap.usage = usage
-                }
-
-                // La página de uso de Ajustes: se lee el porcentaje de cada límite.
-                if path.contains("usage") {
-                    var texts: [String] = []
-                    var inner = 6000
-                    collectTexts(area, into: &texts, budget: &inner)
-                    if let usage = Self.parseUsage(texts) { snap.usage = usage }
-                    continue
-                }
-
-                guard path.hasPrefix("/chat/") || path.hasPrefix("/new") || path.hasPrefix("/project/") else { continue }
-                var inner = 30000
-                if hasStopButton(area, budget: &inner) {
-                    let title = (attr(area, kAXTitleAttribute) as? String)
-                        .map { $0.replacingOccurrences(of: " - Claude", with: "") }
-                        .flatMap { $0.isEmpty || $0 == "Claude" ? nil : $0 } ?? "Chat"
-                    snap.active[url.path] = title
-                    if !isClaude { snap.sources[url.path] = app.bundleIdentifier }
+            }
+        } else {
+            // En un navegador hay que buscar siempre la pestaña que se ve, pero
+            // sin entrar en las páginas: solo interesan las de claude.ai.
+            let before = state.pages
+            state.pages = []
+            for window in windows {
+                var budget = 4000
+                collectPages(window, into: &state.pages, inside: [], nested: false, budget: &budget)
+            }
+            state.pages.removeAll { page in
+                guard let host = page.url?.host else { return true }
+                return !(host == "claude.ai" || host.hasSuffix(".claude.ai"))
+            }
+            if !mustRead { mustRead = Set(state.pages.compactMap { $0.url?.absoluteString }) != state.urls }
+            for i in state.pages.indices {
+                if mustRead {
+                    var budget = 20000
+                    var inner: [Page] = [state.pages[i]]
+                    for child in children(state.pages[i].area) { collectPages(child, into: &inner, inside: [0], nested: true, budget: &budget) }
+                    state.pages[i] = inner[0]
+                } else if let same = before.first(where: { $0.url == state.pages[i].url }) {
+                    state.pages[i].usageLabel = same.usageLabel
                 }
             }
         }
+
+        state.windows = windows
+        if mustRead { state.readAt = now }
+        let urls = Set(state.pages.compactMap { $0.url?.absoluteString })
+        if urls != state.urls {
+            state.urls = urls
+            state.urlsChangedAt = now
+        }
+        known[pid] = state
+
+        for page in state.pages {
+            guard let url = page.url else { continue }
+            let path = url.path
+
+            // El contexto de la sesión de Code que se ve. Va siempre con la
+            // dirección de su página, así que nunca pasa de una sesión a otra.
+            if isClaude, path.hasPrefix("/epitaxy/"), let label = page.contextLabel,
+               let parsed = Self.parseContextLabel(label) {
+                snap.context = SeenContext(localId: String(path.dropFirst("/epitaxy/".count)), used: parsed.used, window: parsed.window)
+            }
+
+            // El uso solo cuando se acaba de leer: lleva la hora de la medición.
+            if mustRead, let label = page.usageLabel, let usage = Self.parseUsageLabel(label) {
+                snap.usage = usage
+            }
+
+            // La página de uso de Ajustes: se lee el porcentaje de cada límite.
+            if path.contains("usage") {
+                if mustRead {
+                    var texts: [String] = []
+                    var inner = 6000
+                    collectTexts(page.area, into: &texts, budget: &inner)
+                    if let usage = Self.parseUsage(texts) { snap.usage = usage }
+                }
+                continue
+            }
+
+            // Si el chat está respondiendo se mira en todas las pasadas.
+            guard path.hasPrefix("/chat/") || path.hasPrefix("/new") || path.hasPrefix("/project/") else { continue }
+            var inner = 30000
+            if hasStopButton(page.area, budget: &inner) {
+                let title = (attr(page.area, kAXTitleAttribute) as? String)
+                    .map { $0.replacingOccurrences(of: " - Claude", with: "") }
+                    .flatMap { $0.isEmpty || $0 == "Claude" ? nil : $0 } ?? "Chat"
+                snap.active[url.path] = title
+                if !isClaude { snap.sources[url.path] = app.bundleIdentifier }
+            }
+        }
+    }
+
+    private func pageURL(_ area: AXUIElement) -> URL? {
+        let value = attr(area, "AXURL")
+        return value as? URL ?? (value as? String).flatMap(URL.init(string:))
+    }
+
+    /// Un solo recorrido que junta las páginas de una ventana y, de cada una,
+    /// los botones de contexto y de uso. `inside` son las páginas que
+    /// contienen a este elemento. Sin `nested` no se entra en las páginas.
+    private func collectPages(_ e: AXUIElement, into pages: inout [Page], inside: [Int], nested: Bool, budget: inout Int, depth: Int = 0) {
+        budget -= 1
+        guard budget > 0, depth < Self.maxDepth else { return }
+        let (role, kids) = roleAndChildren(e)
+        var inside = inside
+        switch role {
+        case "AXStaticText", "AXImage":
+            return
+        case "AXButton", "AXPopUpButton":
+            guard !inside.isEmpty else { break }
+            let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
+            // El cuadro de escribir está al final de la página: vale el último.
+            if Self.isContextLabel(label) { for i in inside { pages[i].contextLabel = label } }
+            if Self.isUsageLabel(label) { for i in inside { pages[i].usageLabel = label } }
+            return
+        case "AXWebArea":
+            // La misma página puede colgar de varios sitios del árbol.
+            guard !pages.contains(where: { CFEqual($0.area, e) }) else { return }
+            pages.append(Page(area: e, url: pageURL(e)))
+            if !nested { return }
+            inside.append(pages.count - 1)
+        default:
+            break
+        }
+        for c in kids { collectPages(c, into: &pages, inside: inside, nested: nested, budget: &budget, depth: depth + 1) }
+        // Safari guarda la página en «AXContents» de un grupo opaco, no en sus hijos.
+        if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" {
+            for c in children(e, attribute: "AXContents") where !kids.contains(where: { CFEqual($0, c) }) {
+                collectPages(c, into: &pages, inside: inside, nested: nested, budget: &budget, depth: depth + 1)
+            }
+        }
+    }
+
+    private static func isContextLabel(_ label: String) -> Bool {
+        let lower = label.lowercased()
+        return lower.hasPrefix("contexto") || lower.hasPrefix("context")
+    }
+
+    private static func isUsageLabel(_ label: String) -> Bool {
+        guard label.contains("%") else { return false }
+        let lower = label.lowercased()
+        return lower.hasPrefix("uso") || lower.hasPrefix("usage") || lower.contains("5 horas") || lower.contains("5-hour")
+    }
+
+    /// El tipo de un elemento y sus hijos en una sola consulta a la otra app.
+    private func roleAndChildren(_ e: AXUIElement) -> (role: String?, children: [AXUIElement]) {
+        var values: CFArray?
+        let names = [kAXRoleAttribute, kAXChildrenAttribute] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(e, names, AXCopyMultipleAttributeOptions(), &values) == .success,
+              let list = values as? [AnyObject], list.count == 2
+        else { return (nil, []) }
+        // Lo que no existe llega como un código de error, no como texto o lista.
+        return (list[0] as? String, (list[1] as? [AXUIElement]) ?? [])
     }
 
     private func report(_ snap: Snapshot) {
@@ -661,8 +808,10 @@ final class ChatWatcher {
                 if let w = windows(of: root).first { trace(w, 0) }
                 for w in windows(of: root) {
                     var budget = 4000
-                    for a in webAreas(in: w, budget: &budget, nested: false) {
-                        out += "\(id) \(String(describing: attr(a, "AXURL"))) gastado=\(4000 - budget)\n"
+                    var pages: [Page] = []
+                    collectPages(w, into: &pages, inside: [], nested: false, budget: &budget)
+                    for page in pages {
+                        out += "\(id) \(String(describing: page.url)) gastado=\(4000 - budget)\n"
                     }
                 }
             }
@@ -670,78 +819,24 @@ final class ChatWatcher {
         return out
     }
 
-    private func webAreas(in e: AXUIElement, budget: inout Int, nested: Bool = true, depth: Int = 0) -> [AXUIElement] {
-        budget -= 1
-        guard budget > 0, depth < Self.maxDepth else { return [] }
-        var found: [AXUIElement] = []
-        let role = attr(e, kAXRoleAttribute) as? String
-        if role == "AXWebArea" {
-            found.append(e)
-            // En Claude se sigue bajando (áreas anidadas); en un navegador, no hace falta.
-            if !nested { return found }
-        }
-        var kids = children(e)
-        // Safari guarda la página en «AXContents» de un grupo opaco, no en sus hijos.
-        if role == "AXOpaqueProviderGroup" || role == "AXScrollArea" {
-            kids += (attr(e, "AXContents") as? [AXUIElement]) ?? []
-        }
-        for c in kids { found += webAreas(in: c, budget: &budget, nested: nested, depth: depth + 1) }
-        return found
-    }
-
     private static let stopWords = ["stop", "detener", "parar"]
 
     private func hasStopButton(_ e: AXUIElement, budget: inout Int, depth: Int = 0) -> Bool {
         budget -= 1
         guard budget > 0, depth < Self.maxDepth else { return false }
-        if attr(e, kAXRoleAttribute) as? String == "AXButton" {
+        let (role, kids) = roleAndChildren(e)
+        if role == "AXButton" {
             let label = [kAXDescriptionAttribute, kAXTitleAttribute, kAXHelpAttribute]
                 .compactMap { attr(e, $0) as? String }
                 .joined(separator: " ")
                 .lowercased()
-            if Self.stopWords.contains(where: { label.contains($0) }) { return true }
-            return false
+            return Self.stopWords.contains(where: { label.contains($0) })
         }
         // Las imágenes y el texto no tienen botones dentro.
-        if let role = attr(e, kAXRoleAttribute) as? String,
-           role == "AXStaticText" || role == "AXImage" { return false }
+        if role == "AXStaticText" || role == "AXImage" { return false }
         // El cuadro de escribir (donde está el botón) va al final: se mira primero.
-        for c in children(e).reversed() where hasStopButton(c, budget: &budget, depth: depth + 1) { return true }
+        for c in kids.reversed() where hasStopButton(c, budget: &budget, depth: depth + 1) { return true }
         return false
-    }
-
-    private func findLabel(_ e: AXUIElement, budget: inout Int, depth: Int = 0, matching: (String) -> Bool) -> String? {
-        budget -= 1
-        guard budget > 0, depth < Self.maxDepth else { return nil }
-        let role = attr(e, kAXRoleAttribute) as? String
-        if role == "AXPopUpButton" || role == "AXButton" {
-            let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
-            return matching(label) ? label : nil
-        }
-        if role == "AXStaticText" || role == "AXImage" { return nil }
-        for c in children(e).reversed() {
-            if let found = findLabel(c, budget: &budget, depth: depth + 1, matching: matching) { return found }
-        }
-        return nil
-    }
-
-    private func findUsageLabel(_ e: AXUIElement, budget: inout Int, depth: Int = 0) -> String? {
-        budget -= 1
-        guard budget > 0, depth < Self.maxDepth else { return nil }
-        let role = attr(e, kAXRoleAttribute) as? String
-        if role == "AXPopUpButton" || role == "AXButton" {
-            let label = (attr(e, kAXTitleAttribute) as? String) ?? (attr(e, kAXDescriptionAttribute) as? String) ?? ""
-            let lower = label.lowercased()
-            if label.contains("%"), lower.hasPrefix("uso") || lower.hasPrefix("usage") || lower.contains("5 horas") || lower.contains("5-hour") {
-                return label
-            }
-            return nil
-        }
-        if role == "AXStaticText" || role == "AXImage" { return nil }
-        for c in children(e).reversed() {
-            if let found = findUsageLabel(c, budget: &budget, depth: depth + 1) { return found }
-        }
-        return nil
     }
 
     /// «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.» o
@@ -832,16 +927,19 @@ struct Usage: Equatable {
 }
 
 final class Store: ObservableObject {
-    @Published private(set) var sessions: [Session] = []
-    @Published var now = Date()
+    // `sessions`, `now`, `usage`, `chatStatus` y `today` cambian cada poco y casi
+    // siempre sin que se note en pantalla: no avisan solos. `publishIfNeeded()`
+    // avisa a la vista cuando cambia algo de lo que se está viendo.
+    private(set) var sessions: [Session] = []
+    var now = Date()
     @Published var isHovering = false
-    @Published private(set) var islandSize = CGSize(width: 200, height: 32)
+    private(set) var islandSize = CGSize(width: 200, height: 32)
     @Published private var dismissed: Set<String> = []
     /// Tareas terminadas que ya has visto (se guardan entre aperturas).
     @Published private var acknowledged = Set(UserDefaults.standard.stringArray(forKey: "reviewed") ?? [])
 
-    @Published private(set) var usage: Usage?
-    @Published private(set) var chatStatus = ChatWatcher.Snapshot()
+    private(set) var usage: Usage?
+    private(set) var chatStatus = ChatWatcher.Snapshot()
 
     private var trackers: [String: TranscriptTracker] = [:]
     private var lastContext: [String: Int] = [:]
@@ -853,9 +951,9 @@ final class Store: ObservableObject {
     /// Los estados ya leídos: solo se releen los archivos que cambian.
     private var stateFiles: [String: (modified: Date, state: [String: Any])] = [:]
     private var previousPhases: [String: Phase] = [:]
-    @Published private(set) var today = DayStats()
-    @Published private(set) var hoverStartedAt: Date?
-    @Published private(set) var tiredUntil: Date?
+    private(set) var today = DayStats()
+    private(set) var hoverStartedAt: Date?
+    private var tiredUntil: Date?
     private var wasNearLimit = false
 
     // Ajustes (clic derecho en la isla).
@@ -929,6 +1027,41 @@ final class Store: ObservableObject {
                               permission: PermissionAsk(id: "x", tool: "Bash", detail: "npm install && npm run build"))
         }
         sessions = list
+    }
+
+    /// Lo que la isla enseña en este momento.
+    private struct Shown: Equatable {
+        var compact: MascotState?
+        var keys: [String]
+        // Solo con la isla abierta:
+        var header: MascotState?
+        var rows: [Session] = []
+        var mascots: [MascotState] = []
+        var usage: [Usage.Window?] = []
+        var isPast: [Bool] = []
+        var today: DayStats?
+        var needsTrust = false
+        /// Los textos con hora («mañana», «hace 12 min») cambian como mucho cada minuto.
+        var minute = 0
+    }
+    private var shown: Shown?
+
+    private func publishIfNeeded() {
+        let visible = self.visible
+        var next = Shown(compact: compactMascot, keys: visible.map(\.turnKey))
+        if isExpanded {
+            next.header = headerMascot
+            next.rows = visible
+            next.mascots = visible.map { $0.mascot(now: now) }
+            next.usage = [usage?.fiveHour, usage?.weekly]
+            next.isPast = next.usage.map { ($0?.resetsAt).map { $0 <= now } ?? false }
+            next.today = today
+            next.needsTrust = chatStatus.isRunning && !chatStatus.isTrusted
+            next.minute = Int(now.timeIntervalSinceReferenceDate / 60)
+        }
+        guard next != shown else { return }
+        shown = next
+        objectWillChange.send()
     }
 
     func reportSize(_ size: CGSize) {
@@ -1264,7 +1397,7 @@ final class Store: ObservableObject {
     static func planSamples() -> [(at: Date, fiveHour: Double?, weekly: Double?)] {
         let url = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Claude/plan-usage-history.json")
-        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        let modified = fileInfo(url.path)?.modified
         if let memo = samplesMemo, memo.modified == modified { return memo.samples }
         guard let data = try? Data(contentsOf: url),
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -1318,7 +1451,7 @@ final class Store: ObservableObject {
         var liveTrackers: Set<String> = []
 
         for file in files where file.pathExtension == "json" {
-            let modified = (try? fm.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date ?? .distantPast
+            let modified = fileInfo(file.path)?.modified ?? .distantPast
             let obj: [String: Any]
             if let known = stateFiles[file.path], known.modified == modified {
                 obj = known.state
@@ -1405,8 +1538,8 @@ final class Store: ObservableObject {
 
         recordFinished(next)
 
-
         if next != sessions { sessions = next }
+        publishIfNeeded()
     }
 }
 
@@ -1488,6 +1621,92 @@ enum MascotState: Equatable {
     case done, asking, tired
 }
 
+/// La mascota animada en una capa propia: cada fotograma solo cambia la imagen
+/// de la capa, y solo si el dibujo es otro. Con un TimelineView, cada fotograma
+/// obligaba a SwiftUI a recolocar la isla entera, cinco veces por segundo.
+struct MascotLayer: NSViewRepresentable {
+    let state: MascotState
+    let pixel: CGFloat
+
+    func makeNSView(context: Context) -> MascotNSView { MascotNSView() }
+    func updateNSView(_ view: MascotNSView, context: Context) { view.show(state, pixel: pixel) }
+}
+
+final class MascotNSView: NSView {
+    private var state = MascotState.idle
+    private var pixel: CGFloat = 0
+    private var grid: [[Character]] = []
+    private let picture = CALayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        picture.anchorPoint = .zero
+        picture.contentsScale = 2
+        picture.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        layer?.addSublayer(picture)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    /// Los clics son de la fila o de la isla, no del dibujo.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { MascotClock.shared.remove(self) } else { MascotClock.shared.add(self) }
+    }
+
+    func show(_ state: MascotState, pixel: CGFloat) {
+        guard state != self.state || pixel != self.pixel else { return }
+        self.state = state
+        self.pixel = pixel
+        draw(force: true)
+    }
+
+    func draw(force: Bool = false) {
+        guard pixel > 0 else { return }
+        let next = Mascot.sprite(state, frame: Mascot.currentFrame)
+        guard force || next != grid else { return }
+        grid = next
+        let image = Mascot.cachedImage(next, pixel: pixel)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        picture.bounds = CGRect(x: 0, y: 0, width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+        picture.contents = image
+        CATransaction.commit()
+    }
+}
+
+/// Un solo reloj para todas las mascotas a la vista; parado si no hay ninguna.
+final class MascotClock {
+    static let shared = MascotClock()
+    private let views = NSHashTable<MascotNSView>.weakObjects()
+    private var timer: Timer?
+
+    func add(_ view: MascotNSView) {
+        views.add(view)
+        guard timer == nil else { return }
+        // En punto con el cambio de fotograma, como antes.
+        let next = Double(Mascot.currentFrame + 1) * Mascot.tick
+        let t = Timer(fire: Date(timeIntervalSinceReferenceDate: next + 0.002), interval: Mascot.tick, repeats: true) { [weak self] _ in self?.tick() }
+        t.tolerance = 0.01
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func remove(_ view: MascotNSView) {
+        views.remove(view)
+        if views.count == 0 { timer?.invalidate(); timer = nil }
+    }
+
+    private func tick() {
+        let all = views.allObjects
+        if all.isEmpty { timer?.invalidate(); timer = nil }
+        for view in all { view.draw() }
+    }
+}
+
 /// La mascota de Claude en píxeles (12 × 10), con su animación para cada
 /// estado. Colores originales: coral, ojos negros, papel blanco, lápiz amarillo.
 struct Mascot: View, Animatable {
@@ -1501,26 +1720,51 @@ struct Mascot: View, Animatable {
     }
 
     static let cols = 12, rows = 10
-    private static let tick = 0.18
+    static let tick = 0.18
+    static var currentFrame: Int { Int(Date().timeIntervalSinceReferenceDate / tick) }
+
+    @Environment(\.isIslandPreview) private var isPreview
 
     var body: some View {
-        TimelineView(.periodic(from: .distantPast, by: Self.tick)) { context in
-            let frame = Int(context.date.timeIntervalSinceReferenceDate / Self.tick)
-            Image(decorative: Self.image(state, frame: frame, pixel: pixel), scale: 2)
+        Group {
+            if isPreview { // ImageRenderer no dibuja vistas de AppKit
+                Image(decorative: Self.image(state, frame: Self.currentFrame, pixel: pixel), scale: 2)
+            } else {
+                MascotLayer(state: state, pixel: pixel)
+            }
         }
         .frame(width: CGFloat(Self.cols) * pixel, height: CGFloat(Self.rows) * pixel, alignment: .topLeading)
         .accessibilityLabel("Claude")
     }
 
+    /// Las imágenes ya dibujadas, por dibujo y tamaño. Solo los tamaños fijos:
+    /// al abrir y cerrar `pixel` pasa por muchos que no se repiten.
+    private static var cache: [String: CGImage] = [:]
+    private static let fixedPixels: Set<CGFloat> = [1.4, 2]
+
+    static func cachedImage(_ grid: [[Character]], pixel: CGFloat) -> CGImage {
+        guard fixedPixels.contains(pixel) else { return image(grid, pixel: pixel) }
+        let key = "\(pixel) " + String(grid.joined())
+        if let known = cache[key] { return known }
+        if cache.count >= 150 { cache.removeAll() } // unos 10 KB cada una
+        let new = image(grid, pixel: pixel)
+        cache[key] = new
+        return new
+    }
+
     /// El fotograma como imagen pequeña dibujada en memoria (unos 10 KB). Un
     /// Canvas haría lo mismo, pero carga Metal: decenas de MB para 120 píxeles.
     static func image(_ state: MascotState, frame: Int, pixel: CGFloat) -> CGImage {
+        image(sprite(state, frame: frame), pixel: pixel)
+    }
+
+    static func image(_ grid: [[Character]], pixel: CGFloat) -> CGImage {
         let w = max(1, Int((CGFloat(cols) * pixel * 2).rounded(.up))), h = max(1, Int((CGFloat(rows) * pixel * 2).rounded(.up)))
         let gc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         gc.translateBy(x: 0, y: CGFloat(h))
         gc.scaleBy(x: 2, y: -2)
-        for (r, row) in sprite(state, frame: frame).enumerated() {
+        for (r, row) in grid.enumerated() {
             for (c, ch) in row.enumerated() {
                 guard let color = color(ch) else { continue }
                 // Un poco de solape para que no se vean juntas entre píxeles.
@@ -1987,13 +2231,12 @@ final class PlanUsageCache {
         if org == nil { org = Self.organization() }
         guard let org else { return nil }
         // Entre las entradas posibles, la más reciente que se pueda leer.
-        let fm = FileManager.default
         var candidates: [(String, Date)] = []
         if paths.isEmpty {
             paths = Self.queries.map { dir.appendingPathComponent(Self.fileName("1/0/https://claude.ai/api/organizations/\(org)/usage\($0)")).path }
         }
         for path in paths {
-            if let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date { candidates.append((path, m)) }
+            if let m = fileInfo(path)?.modified { candidates.append((path, m)) }
         }
         for (path, modified) in candidates.sorted(by: { $0.1 > $1.1 }) {
             if let memo, memo.path == path, memo.modified == modified {
@@ -2618,7 +2861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Lejos de la isla no importa si está abierto Mission Control.
         if isNear || isOverviewOpen, Date().timeIntervalSince(lastOverviewCheck) > 0.15 { checkOverview() }
         if isHiddenForFullscreen || isOverviewOpen {
-            panel.ignoresMouseEvents = true
+            if !panel.ignoresMouseEvents { panel.ignoresMouseEvents = true }
             return
         }
         let size = store.islandSize
@@ -2634,7 +2877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             checkOverview()
             if isOverviewOpen { inside = false }
         }
-        panel.ignoresMouseEvents = !inside
+        if panel.ignoresMouseEvents == inside { panel.ignoresMouseEvents = !inside }
 
         if inside {
             leftAt = nil
