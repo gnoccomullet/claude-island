@@ -482,6 +482,11 @@ final class ChatWatcher {
         var isRunning = false
         /// Chats que están respondiendo, por ruta (`/chat/<id>`) y su título.
         var active: [String: String] = [:]
+        /// Chats que se ven (abiertos o en la barra lateral) y no responden. Los
+        /// que no están ni aquí ni en `active` no se ven: no se sabe nada de ellos.
+        var idle: Set<String> = []
+        /// Navegadores abiertos.
+        var browsers: Set<String> = []
         /// Para un chat abierto en un navegador, cuál (para volver a él).
         var sources: [String: String] = [:]
         /// El uso leído en la página de uso de Ajustes, si está abierta.
@@ -561,11 +566,31 @@ final class ChatWatcher {
             return
         }
         let open = Self.browsers.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+        snap.browsers = Set(open.compactMap(\.bundleIdentifier))
         let pids = Set((open + (claude.map { [$0] } ?? [])).map(\.processIdentifier))
         known = known.filter { pids.contains($0.key) } // apps que ya se cerraron
         if let claude { scanApp(claude, isClaude: true, into: &snap) }
         for app in open { scanApp(app, isClaude: false, into: &snap) }
+        // Si en un sitio se ve respondiendo, es que responde.
+        snap.idle.subtract(snap.active.keys)
         report(snap)
+    }
+
+    /// Un chat en la barra lateral de Claude. Su enlace dice el título y, detrás,
+    /// el estado: «Título del chat En ejecución Incluye un artefacto».
+    private struct ChatRow {
+        let link: AXUIElement
+        let path: String
+        let name: String
+    }
+
+    private static let runningWords = ["en ejecución", "running"]
+
+    /// ¿Dice la fila que ese chat está respondiendo? El título se quita antes:
+    /// podría contener esas mismas palabras.
+    static func isRunningRow(label: String, name: String) -> Bool {
+        let state = (label.hasPrefix(name) ? String(label.dropFirst(name.count)) : label).lowercased()
+        return runningWords.contains { state.contains($0) }
     }
 
     /// Una página web abierta en una ventana y lo último que se leyó de ella.
@@ -576,6 +601,7 @@ final class ChatWatcher {
         var contextLabel: String?
         /// «Uso: 88% del límite de 5 horas y Se restablece a las 8:20 p.m.»
         var usageLabel: String?
+        var chatRows: [ChatRow] = []
     }
 
     /// Lo que se recuerda de cada app entre pasadas.
@@ -594,6 +620,8 @@ final class ChatWatcher {
     /// Tras cambiar de página se lee en todas las pasadas durante un momento:
     /// la dirección cambia antes que el contenido.
     private static let settleTime: TimeInterval = 6
+    /// Un chat recién abierto tarda un poco en enseñar su botón de detener.
+    private static let loadTime: TimeInterval = 3
 
     private func scanApp(_ app: NSRunningApplication, isClaude: Bool, into snap: inout Snapshot) {
         let pid = app.processIdentifier
@@ -649,6 +677,7 @@ final class ChatWatcher {
                     state.pages[i] = inner[0]
                 } else if let same = before.first(where: { $0.url == state.pages[i].url }) {
                     state.pages[i].usageLabel = same.usageLabel
+                    state.pages[i].chatRows = same.chatRows
                 }
             }
         }
@@ -689,6 +718,18 @@ final class ChatWatcher {
                 continue
             }
 
+            // La barra lateral dice cuáles de los otros chats siguen respondiendo.
+            for row in page.chatRows {
+                guard let label = attr(row.link, kAXTitleAttribute) as? String ?? attr(row.link, kAXDescriptionAttribute) as? String else { continue }
+                if Self.isRunningRow(label: label, name: row.name) {
+                    guard snap.active[row.path] == nil else { continue }
+                    snap.active[row.path] = row.name
+                    if !isClaude { snap.sources[row.path] = app.bundleIdentifier }
+                } else {
+                    snap.idle.insert(row.path)
+                }
+            }
+
             // Si el chat está respondiendo se mira en todas las pasadas.
             guard path.hasPrefix("/chat/") || path.hasPrefix("/new") || path.hasPrefix("/project/") else { continue }
             var inner = 30000
@@ -698,6 +739,8 @@ final class ChatWatcher {
                     .flatMap { $0.isEmpty || $0 == "Claude" ? nil : $0 } ?? "Chat"
                 snap.active[url.path] = title
                 if !isClaude { snap.sources[url.path] = app.bundleIdentifier }
+            } else if now.timeIntervalSince(state.urlsChangedAt) >= Self.loadTime {
+                snap.idle.insert(url.path)
             }
         }
     }
@@ -724,6 +767,16 @@ final class ChatWatcher {
             // El cuadro de escribir está al final de la página: vale el último.
             if Self.isContextLabel(label) { for i in inside { pages[i].contextLabel = label } }
             if Self.isUsageLabel(label) { for i in inside { pages[i].usageLabel = label } }
+            return
+        case "AXLink":
+            guard let page = inside.first, let url = pageURL(e), url.path.hasPrefix("/chat/"),
+                  !pages[page].chatRows.contains(where: { CFEqual($0.link, e) }),
+                  // Solo las filas de la barra, no un enlace dentro de un mensaje.
+                  let parent = attr(e, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID(),
+                  (attr(parent as! AXUIElement, "AXDOMClassList") as? [String])?.contains("sb-row") == true,
+                  let name = kids.lazy.compactMap({ self.attr($0, kAXValueAttribute) as? String }).first(where: { !$0.isEmpty })
+            else { break }
+            pages[page].chatRows.append(ChatRow(link: e, path: url.path, name: name))
             return
         case "AXWebArea":
             // La misma página puede colgar de varios sitios del árbol.
@@ -976,6 +1029,10 @@ final class Store: ObservableObject {
         sessions.contains { $0.phase == .working || $0.phase == .waiting } || isHovering
     }
     private var chats: [String: Session] = [:]
+    /// Cuántas pasadas seguidas lleva un chat en curso sin responder.
+    private var chatIdlePasses: [String: Int] = [:]
+    /// Cuándo se vio por última vez cada chat en curso.
+    private var chatSeenAt: [String: Date] = [:]
     private var timer: Timer?
     private let chatWatcher = ChatWatcher()
 
@@ -1263,31 +1320,59 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Un chat aparece al empezar a responder y queda «terminado» cuando el
-    /// botón de detener desaparece.
+    /// Un chat aparece al empezar a responder y queda «terminado» cuando se ve
+    /// que ya no responde, en su página o en la barra lateral.
     private func applyChats(_ snap: ChatWatcher.Snapshot) {
         if snap != chatStatus { chatStatus = snap }
         if let ctx = snap.context, ctx.window != knownContextWindow { UserDefaults.standard.set(ctx.window, forKey: "contextWindow") }
         if let seen = snap.usage, usageNeedsSaving(seen) { saveUsage(seen) }
         let now = Date()
+        // Un chat nuevo responde primero en «/new» y enseguida pasa a tener su
+        // propia dirección: es el mismo, no uno que termina y otro que empieza.
+        var startedAt: Date?
+        for (path, chat) in chats where !path.hasPrefix("/chat/") && chat.phase == .working && snap.active[path] == nil && !snap.idle.contains(path) {
+            startedAt = chat.turnStartedAt
+            chats[path] = nil
+        }
         for (path, title) in snap.active {
+            chatIdlePasses[path] = nil
+            chatSeenAt[path] = now
             if let existing = chats[path], existing.phase == .working {
                 chats[path]?.name = title
                 chats[path]?.browser = snap.sources[path]
             } else {
                 chats[path] = Session(
                     id: "chat:\(path)", name: title, phase: .working,
-                    turnStartedAt: now, endedAt: nil, summary: nil, waitingMessage: nil, isChat: true,
+                    turnStartedAt: startedAt ?? now, endedAt: nil, summary: nil, waitingMessage: nil, isChat: true,
                     browser: snap.sources[path]
                 )
+                startedAt = nil
             }
         }
         for (path, chat) in chats where chat.phase == .working && snap.active[path] == nil {
             // Si la app se cierra o se pierde el permiso, el chat cuenta como detenido.
-            chats[path]?.phase = snap.isRunning && snap.isTrusted ? .done : .stopped
-            chats[path]?.endedAt = now
+            let isOpen = chat.browser.map(snap.browsers.contains) ?? snap.isRunning
+            if !isOpen || !snap.isTrusted {
+                chats[path]?.phase = .stopped
+                chats[path]?.endedAt = now
+            } else if snap.idle.contains(path) {
+                // Dos pasadas seguidas: el botón puede faltar un instante.
+                chatIdlePasses[path, default: 0] += 1
+                chatSeenAt[path] = now
+                if chatIdlePasses[path, default: 0] >= 2 {
+                    chats[path]?.phase = .done
+                    chats[path]?.endedAt = now
+                }
+            } else {
+                // No se ve: dejar de verlo no es terminar. Si no vuelve a verse
+                // en mucho rato se quita, sin decir que ha terminado.
+                chatIdlePasses[path] = nil
+                if now.timeIntervalSince(chatSeenAt[path] ?? now) > 30 * 60 { chats[path] = nil }
+            }
         }
         chats = chats.filter { _, c in c.phase == .working || now.timeIntervalSince(c.endedAt ?? now) < 2 * 3600 }
+        chatIdlePasses = chatIdlePasses.filter { chats[$0.key]?.phase == .working }
+        chatSeenAt = chatSeenAt.filter { chats[$0.key]?.phase == .working }
         refresh()
     }
 
